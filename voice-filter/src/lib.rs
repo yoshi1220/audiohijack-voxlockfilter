@@ -3,6 +3,7 @@
 mod ffi;
 mod ring;
 mod worker;
+use ffi::{StreamTime, stream_elapsed, stream_time};
 use ring::Ring;
 use std::{
     sync::atomic::{
@@ -10,7 +11,7 @@ use std::{
         Ordering::{AcqRel, Acquire, Release},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use truce::prelude::*;
 use truce_gui_types::layout::{GridLayout, dropdown, toggle, widgets};
@@ -156,13 +157,13 @@ struct Session {
     factor: usize,
     delay: usize,
     waiting: usize,
-    last: Option<Instant>,
+    last: Option<StreamTime>,
     last_frames: usize,
     input: Vec<f32>,
     output: Vec<f32>,
     channels: usize,
     beat: usize,
-    last_progress: Instant,
+    last_progress: StreamTime,
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -188,7 +189,7 @@ impl Session {
             output: vec![0.0; MAX_BLOCK_FRAMES],
             channels: 0,
             beat: 0,
-            last_progress: Instant::now(),
+            last_progress: stream_time(),
         }
     }
     // Budget one input batch, one batch for inference, and 80 ms for
@@ -265,9 +266,9 @@ impl Session {
         status
     }
 
-    fn callback_timed_out(&self, now: Instant) -> bool {
+    fn callback_timed_out(&self, now: StreamTime) -> bool {
         self.last.is_some_and(|last| {
-            let elapsed = now.duration_since(last);
+            let elapsed = stream_elapsed(now, last);
             if elapsed <= CALLBACK_TIMEOUT {
                 return false;
             }
@@ -306,7 +307,7 @@ impl Session {
         let n = b.num_samples();
         let channels = b.num_input_channels();
         self.ensure_ready()?;
-        let now = Instant::now();
+        let now = stream_time();
         let beat = self.q.heartbeat.load(Acquire);
         if self.last.is_none() || beat != self.beat {
             self.last_progress = now;
@@ -314,7 +315,7 @@ impl Session {
         }
         if self.callback_timed_out(now)
             || (self.last.is_some() && channels != self.channels)
-            || now.duration_since(self.last_progress)
+            || stream_elapsed(now, self.last_progress)
                 > Duration::from_millis((self.delay / self.factor / 16) as u64)
             || !self.copy_mono(b)
             || !self.q.input.push(&self.input[..n])

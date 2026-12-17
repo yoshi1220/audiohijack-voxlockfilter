@@ -82,6 +82,12 @@ impl Registered {
         handle.enroll(reference.samples())
     }
 
+    /// VoxLock rebuilds the stream and clears its history on successful
+    /// SetVoiceSample. Consume the old stream even if enrollment fails.
+    pub fn reenroll(self, reference: &Reference) -> Result<Self> {
+        self.handle.enroll(reference.samples())
+    }
+
     pub fn run(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<()> {
         let count = i32::try_from(input.len())?;
         // SAFETY: the handle has exclusive access and input spans count floats.

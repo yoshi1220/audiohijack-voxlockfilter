@@ -1,4 +1,6 @@
-use crate::{BAD_WAV, ENGINE, MISSING, MODEL, Queue, READY, RELOAD, RESET, STOP};
+use crate::{
+    BAD_WAV, ENGINE, MISSING, MODEL, Queue, READY, RELOAD, RESET, STOP, stream_elapsed, stream_time,
+};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::Ordering::{Acquire, Release},
@@ -26,6 +28,11 @@ struct Sources<'a> {
     before: [Option<Stamp>; 3],
 }
 
+struct Loaded {
+    stamps: [Option<Stamp>; 3],
+    engine: separation::Registered,
+}
+
 impl<'a> Sources<'a> {
     fn snapshot(paths: [&'a Path; 3]) -> Self {
         Self {
@@ -34,7 +41,7 @@ impl<'a> Sources<'a> {
         }
     }
 
-    fn open(&self) -> Result<separation::Registered, u8> {
+    fn open(&self, previous: Option<Loaded>) -> Result<separation::Registered, u8> {
         let [voice, enroll, chunk] = self.paths;
         if self.before[0].is_none() {
             return Err(MISSING);
@@ -42,8 +49,13 @@ impl<'a> Sources<'a> {
         if self.before.iter().any(Option::is_none) {
             return Err(MODEL);
         }
+        let previous = previous.filter(|loaded| loaded.stamps == self.before);
         let reference = wav::prepare_reference(voice, None).map_err(|_| BAD_WAV)?;
-        separation::create(enroll, chunk, &reference).map_err(|_| MODEL)
+        match previous {
+            Some(loaded) => loaded.engine.reenroll(&reference),
+            None => separation::create(enroll, chunk, &reference),
+        }
+        .map_err(|_| MODEL)
     }
 
     fn revoke_if_changed(&self, q: &Queue, from: u8) -> bool {
@@ -108,6 +120,7 @@ pub fn run(q: &Queue, factor: usize, dir: Option<PathBuf>, file: Option<PathBuf>
     let enroll = dir.join("enroll.onnx");
     let chunk = dir.join("chunk_int8.onnx");
     let mut retry = Retry::default();
+    let mut previous = None;
     loop {
         match q.state.load(Acquire) {
             STOP => return,
@@ -120,10 +133,16 @@ pub fn run(q: &Queue, factor: usize, dir: Option<PathBuf>, file: Option<PathBuf>
         q.input.clear();
         q.output.clear();
         let files = Sources::snapshot([&file, &enroll, &chunk]);
-        match files.open() {
-            Ok(mut engine) => {
+        match files.open(previous.take()) {
+            Ok(engine) => {
                 retry = Retry::default();
-                stream(q, factor, &files, &mut engine);
+                if let Some(engine) = stream(q, factor, &files, engine) {
+                    previous = Some(Loaded {
+                        stamps: files.before,
+                        engine,
+                    });
+                    continue;
+                }
             }
             Err(error) => {
                 q.transition(RESET, error);
@@ -136,8 +155,7 @@ pub fn run(q: &Queue, factor: usize, dir: Option<PathBuf>, file: Option<PathBuf>
     }
 }
 
-// The engine is borrowed by stream(). Revoke READY on any unexpected
-// return or unwind, before the caller can start destroying the engine.
+// Drop this local before the engine argument, including on unwind.
 struct ReadyGuard<'a>(&'a Queue);
 
 impl Drop for ReadyGuard<'_> {
@@ -191,30 +209,37 @@ impl InputBlock {
     }
 }
 
-fn stream(q: &Queue, factor: usize, files: &Sources<'_>, engine: &mut separation::Registered) {
+// Only a callback-requested reset can reuse the verified models. A late
+// result or a failed inference disqualifies them even if a reset raced it.
+fn stream(
+    q: &Queue,
+    factor: usize,
+    files: &Sources<'_>,
+    mut engine: separation::Registered,
+) -> Option<separation::Registered> {
     let mut input = InputBlock::new(factor);
     let mut output = Vec::with_capacity(BLOCK * 2);
     let mut host = Vec::with_capacity(BLOCK * 2 * factor);
     let mut prev = 0.0;
     let mut first = true;
     if files.revoke_if_changed(q, RESET) || !q.transition(RESET, READY) {
-        return;
+        return None;
     }
     let _ready = ReadyGuard(q);
     // Read after publishing READY. A concurrent setting change revokes
     // READY before the callback consumes any old result.
     let batch = q.hops.load(Acquire) * crate::HOP;
-    let mut observed = Instant::now();
+    let mut observed = stream_time();
     let mut checked = observed;
     while q.state.load(Acquire) == READY {
-        let now = Instant::now();
-        if now.duration_since(observed) > WORKER_TIMEOUT {
-            return;
+        let now = stream_time();
+        if stream_elapsed(now, observed) > WORKER_TIMEOUT {
+            return None;
         }
         observed = now;
-        if now.duration_since(checked) >= Duration::from_millis(40) {
+        if stream_elapsed(now, checked) >= Duration::from_millis(40) {
             if files.revoke_if_changed(q, READY) {
-                return;
+                return None;
             }
             checked = now;
         }
@@ -225,14 +250,16 @@ fn stream(q: &Queue, factor: usize, files: &Sources<'_>, engine: &mut separation
         };
         output.clear();
         if engine.run(mono, &mut output).is_err() || (first && !output.is_empty()) {
-            return;
+            return None;
         }
         first = false;
         // Discard a late result before publishing it or updating the heartbeat.
         if files.revoke_if_changed(q, READY)
-            || q.state.load(Acquire) != READY
-            || observed.elapsed() > WORKER_TIMEOUT
+            || stream_elapsed(stream_time(), observed) > WORKER_TIMEOUT
         {
+            return None;
+        }
+        if q.state.load(Acquire) != READY {
             break;
         }
         host.clear();
@@ -246,11 +273,42 @@ fn stream(q: &Queue, factor: usize, files: &Sources<'_>, engine: &mut separation
             prev = x;
         }
         if !q.output.push(&host) {
-            return;
+            return None;
         }
         q.heartbeat.fetch_add(1, Release);
     }
-    // Never flush a live stream. Dropping the handle discards its tail.
+    // Never flush a live stream. Re-enrollment also discards its tail.
+    (q.state.load(Acquire) == RESET).then_some(engine)
+}
+
+#[test]
+#[ignore = "verified models in VOXLOCK_MODEL_DIR"]
+fn reset_cannot_reuse_models_after_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let voice = dir.path().join("voice.wav");
+    wav::save_new(&voice, &vec![0.2; 48000]).unwrap();
+    let models = PathBuf::from(std::env::var_os("VOXLOCK_MODEL_DIR").unwrap());
+    let enroll = dir.path().join("enroll.onnx");
+    std::fs::copy(models.join("enroll.onnx"), &enroll).unwrap();
+    let chunk = models.join("chunk_int8.onnx");
+    let paths = [voice.as_path(), &enroll, &chunk];
+    let files = Sources::snapshot(paths);
+    let loaded = Loaded {
+        engine: files.open(None).unwrap(),
+        stamps: files.before,
+    };
+    // Replace a model between the reset and the next snapshot. Keep its
+    // size unchanged so only full verification can reject the new file.
+    let replacement = dir.path().join("replacement");
+    std::fs::File::create(&replacement)
+        .unwrap()
+        .set_len(enroll.metadata().unwrap().len())
+        .unwrap();
+    std::fs::rename(replacement, enroll.as_path()).unwrap();
+    assert!(matches!(
+        Sources::snapshot(paths).open(Some(loaded)),
+        Err(MODEL)
+    ));
 }
 
 #[test]

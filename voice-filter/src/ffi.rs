@@ -1,5 +1,40 @@
-//! Locate the image containing this code, even inside a third-party host.
+//! Platform services for the audio callback and inference worker.
 use std::path::PathBuf;
+
+// Rust's Instant uses CLOCK_UPTIME_RAW on macOS, which excludes sleep.
+// CLOCK_MONOTONIC_RAW includes sleep and ignores wall-clock adjustments.
+#[cfg(target_os = "macos")]
+pub type StreamTime = std::time::Duration;
+
+#[cfg(target_os = "macos")]
+pub fn stream_time() -> StreamTime {
+    const CLOCK_MONOTONIC_RAW: u32 = 4;
+    unsafe extern "C" {
+        fn clock_gettime_nsec_np(clock_id: u32) -> u64;
+    }
+    // SAFETY: valid Darwin clock ID. No pointers or shared storage.
+    StreamTime::from_nanos(unsafe { clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub type StreamTime = std::time::Instant;
+
+#[cfg(not(target_os = "macos"))]
+pub fn stream_time() -> StreamTime {
+    StreamTime::now()
+}
+
+pub fn stream_elapsed(now: StreamTime, start: StreamTime) -> std::time::Duration {
+    // A failed Darwin clock read returns zero. Invalidate queued audio.
+    #[cfg(target_os = "macos")]
+    if now.is_zero() || start.is_zero() {
+        return std::time::Duration::MAX;
+    }
+    if now < start {
+        return std::time::Duration::MAX;
+    }
+    now - start
+}
 
 #[cfg(target_os = "macos")]
 pub fn models() -> Option<PathBuf> {

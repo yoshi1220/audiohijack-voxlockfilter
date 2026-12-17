@@ -1,4 +1,6 @@
 use super::*;
+use std::time::Instant;
+
 fn render(s: &mut Session, x: &[f32]) -> (Status, Vec<f32>) {
     let mut left = vec![9.0; x.len()];
     let mut right = left.clone();
@@ -175,11 +177,11 @@ fn stalled_worker_and_full_input_discard_queued_audio() {
             s.channels = 2;
             assert!(s.q.output.push(&[0.9; 256]));
             if stall {
-                s.last_progress = Instant::now() - Duration::from_secs(1);
+                s.last_progress = stream_time() - Duration::from_secs(1);
             } else {
                 while s.q.input.push(&[0.1; 256]) {}
             }
-            s.last = Some(Instant::now());
+            s.last = Some(stream_time());
             let params = VoiceFilterParams::default();
             params.batch.set_index(index);
             params.raw_fallback.set_value(raw);
@@ -238,7 +240,7 @@ fn long_blocks_use_the_previous_frame_count_to_detect_gaps() {
         let mut s = Session::new(factor);
         s.q.state.store(READY, Release);
         render(&mut s, &vec![0.1; frames]);
-        s.last = Some(Instant::now() - Duration::from_millis(elapsed_ms));
+        s.last = Some(stream_time() - Duration::from_millis(elapsed_ms));
         s.waiting = 0;
         assert!(s.q.output.push(&[0.4; 256]));
         s.q.heartbeat.fetch_add(1, Release);
@@ -250,6 +252,22 @@ fn long_blocks_use_the_previous_frame_count_to_detect_gaps() {
             if uninterrupted { READY } else { RESET }
         );
     }
+}
+
+#[test]
+fn discontinuous_clock_discards_queued_audio_even_with_a_fresh_heartbeat() {
+    let mut s = Session::new(3);
+    s.q.state.store(READY, Release);
+    s.channels = 2;
+    s.last = Some(stream_time() + Duration::from_secs(10));
+    s.q.heartbeat.fetch_add(1, Release);
+    s.waiting = 0;
+    assert!(s.q.output.push(&[0.4; 256]));
+    let (status, out) = render(&mut s, &[0.2; 256]);
+    assert!(matches!(status, Status::Audio));
+    assert!(out == [0.0; 256]);
+    assert_eq!(s.q.state.load(Acquire), RESET);
+    assert_eq!(s.waiting, s.delay);
 }
 
 #[test]
@@ -269,7 +287,7 @@ fn timing_and_faults() {
         assert_eq!(s.q.state.load(Acquire), RESET);
     }
     s.q.state.store(READY, Release);
-    s.last = Some(Instant::now() - Duration::from_secs(1));
+    s.last = Some(stream_time() - Duration::from_secs(1));
     assert_eq!(render(&mut s, &[0.5]).1, [0.]);
     assert_eq!(s.q.state.load(Acquire), RESET);
 }
@@ -392,6 +410,46 @@ fn unchanged_invalid_files_still_retry_after_the_delay() {
     assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
     await_state(&s, MISSING);
     assert!(!s.q.input.pop(&mut [0.0]));
+}
+
+#[test]
+#[ignore = "verified models in VOXLOCK_MODEL_DIR"]
+fn repeated_gaps_start_fresh_streams_without_replaying_the_tail() {
+    let models = std::path::PathBuf::from(std::env::var_os("VOXLOCK_MODEL_DIR").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let voice = dir.path().join("voice.wav");
+    voice_check::wav::save_new(&voice, &vec![0.2; 48000]).unwrap();
+    let mut s = Session::new(3);
+    let q = s.q.clone();
+    s.worker = Some(thread::spawn(move || {
+        worker::run(&q, 3, Some(models), Some(voice))
+    }));
+    let input: Vec<_> = (0..8192).map(|i| (i as f32 * 0.04).sin() * 0.3).collect();
+    let mut first = None;
+    for _ in 0..3 {
+        await_state(&s, READY);
+        assert_eq!(s.waiting, s.delay);
+        assert!(!s.q.output.pop(&mut [0.0]));
+        let beat = s.q.heartbeat.load(Acquire);
+        // One hop, one batch and a partial batch left in the input queue.
+        assert!(render(&mut s, &input).1.iter().all(|&v| v == 0.0));
+        let start = Instant::now();
+        while s.q.heartbeat.load(Acquire).wrapping_sub(beat) < 2 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(2));
+        }
+        let mut block = [0.0; 256];
+        assert!(s.q.output.pop(&mut block));
+        assert!(block.iter().any(|&sample| sample != 0.0));
+        assert!(first.get_or_insert(block) == &block);
+        // Leave the rest of the batch queued when the callbacks stop.
+        s.last = Some(stream_time() - Duration::from_secs(1));
+        let (status, out) = render(&mut s, &[0.1; 256]);
+        assert!(matches!(status, Status::Audio));
+        assert!(out == [0.0; 256]);
+    }
+    await_state(&s, READY);
+    assert!(!s.q.output.pop(&mut [0.0]));
 }
 
 #[test]
