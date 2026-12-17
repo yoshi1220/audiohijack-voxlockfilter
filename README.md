@@ -1,8 +1,8 @@
 # Audio Hijack VoxLock Filter
 
-Audio Hijack 4 で、登録した話者の声を抽出する Apple Silicon 向け AUv2 エフェクトです。推論は Mac 内で行います。マイクを自動で登録する機能や、異常時に原音へ切り替える機能はありません。
+Audio Hijack 4 で、登録した話者の声を抽出する Apple Silicon 向け AUv2 エフェクトです。推論は Mac 内で行い、マイクの音声を自動で登録することはありません。
 
-**v0.0.1 は録音評価用のソース版です。** まず録音専用セッションで確認してください。背景の声が残る場合や、負荷が高いと本人の声も途切れる場合があります。AU のバイパスや会議アプリの入力変更は防げません。本人認証や機密保持には使えません。
+**録音評価用のソース版です。** まず録音専用セッションで確認してください。背景の声が残る場合や、負荷が高いと本人の声も途切れる場合があります。AU のバイパスや会議アプリの入力変更は防げません。本人認証や機密保持には使えません。
 
 **初めて使う方へ**　[自作 AU の登録と Audio Hijack への組み込み手順](docs/audio-hijack.md)で、Finder での配置、声の登録、配線、録音の確認方法を説明しています。
 
@@ -12,7 +12,7 @@ Apple Silicon 搭載の Mac、Xcode Command Line Tools、Rust 1.95 以上と Car
 
 ## AU を作成して使う
 
-この版は Mac 上でビルドし、ローカル用にアドホック署名します。Developer ID 署名・公証済みの配布バイナリは含みません。
+Mac 上でビルドし、ローカル用にアドホック署名します。Developer ID 署名・公証済みの配布バイナリは含みません。
 
 ```bash
 cargo install --git https://github.com/truce-audio/truce --rev 6b1b49fa9f98d48f3cbb5f622cea869a69e9eae3 --locked cargo-truce
@@ -22,12 +22,25 @@ cargo install --git https://github.com/truce-audio/truce --rev 6b1b49fa9f98d48f3
 1. ビルド時にネイティブライブラリ、モデル、ライセンスを取得します。スクリプトは SHA-256 を検査し、モデル2個をバンドルに追加してから署名とリンク先を確認します。ビルドに本人の録音は不要です。
 2. Audio Hijack を終了し、最後に表示された `voice-filter/target/local.*/Voice Filter.component` を Finder で `~/Library/Audio/Plug-Ins/Components/` にコピーします。`target/bundles/` にある中間生成物にはモデルが入っていません。
 3. 本人だけが話した3〜30秒の録音を `~/Music/Audio Hijack/my_voice.wav` に置きます。モノラルの 16 bit PCM WAV で、16 kHz と 48 kHz に対応します。マイクの機種や入力ビット深度に合わせて録り直す必要はありません。
-4. ターミナルで `auval -v aufx Vf01 VxLt` を実行します。Audio Hijack を再起動し、セッションのサンプルレートを **48 kHz** に設定します。AU は 16 kHz でも動作する設計で、44.1 kHz などの未対応レートでは無音になります。
+4. ターミナルで `auval -v aufx Vf01 VxLt` を実行します。Audio Hijack を再起動し、セッションのサンプルレートを **48 kHz** に設定します。AU は 16 kHz でも動作する設計です。44.1 kHz などの未対応レートでは分離できません。
 5. 録音専用セッションで `Input Device → Voice Filter → Recorder` の順につなぎます。Audio Unit Effects の **Voice Filter** を **On** にして、Recorder への直通線がないことを確認します。Off にすると原音が通ります。以前の **Voice Filter Gain Test** も原音を通す別の AU です。
 
 ### 操作と遅延
 
-**Batch** は一度に推論する長さです。80〜240 ms の範囲で8 ms 刻みに選択できます。既定は160 ms です。短くすると処理回数が増え、長くすると再生が遅くなります。変更時は未再生の音を破棄し、登録とバッファの準備が終わるまで無音になります。
+**Raw Fallback**（v0.0.2 から）は分離音声を出せない間の出力を選ぶスイッチです。Voice Filter ブロック自体は On のまま使います。
+
+| Raw Fallback | 分離音声を出せない間 | 分離中 |
+| --- | --- | --- |
+| Off（既定） | 無音 | 分離音声 |
+| On | 周囲の声も含む現在の原音 | 分離音声 |
+
+この設定は初回の準備中、Batch の変更中、未登録、登録失敗、モデル異常、未対応レート、推論停止、音切れのときに有効です。登録 WAV やモデルの変更を検出したら、前の分離音声を止めて上の設定に従います。分離音声が用意できた時点で自動的に分離出力へ戻ります。入力がない場合や NaN、無限大を含む場合は On でも無音になります。Audio Hijack 自体が停止している間は、このスイッチで音声を通すことはできません。
+
+声の分離はモノラルです。入力がモノラルならそのまま使い、ステレオなら左右を平均します。出力がステレオの場合は左右に同じ分離音声を送ります。原音を通すときはモノラル入力を左右に複製し、ステレオ入力は左右を保ちます。
+
+原音は分離処理の遅延を加えずに通すため、切り替えの前後で音が飛んだり、同じ言葉が繰り返し聞こえたりすることがあります。背景の会話をそのまま流したくない場合は、セッションを再開する前に Raw Fallback が Off か確認してください。
+
+**Batch** は一度に推論する長さです。80〜240 ms の範囲で8 ms 刻みに選択できます。既定は160 ms です。短くすると処理回数が増え、長くすると再生が遅くなります。変更時は未再生の音を破棄し、登録とバッファの準備をやり直します。
 
 | Batch | 48 kHz で AU がホストへ申告する遅延 |
 | ---: | ---: |
@@ -37,7 +50,7 @@ cargo install --git https://github.com/truce-audio/truce --rev 6b1b49fa9f98d48f3
 
 申告値には入出力機器や会議アプリの遅延を含みません。起動時には別途モデルの読み込み時間がかかります。
 
-**Status** は処理中に更新されます。`Not enrolled` は登録ファイルが見つからない状態、`Preparing` は準備中、`Separating` は分離中です。`Muted` の場合は、表示された原因に応じて WAV の形式、モデルの同梱、サンプルレート、処理負荷を確認してください。ホスト側で表示値を選択しても分離の可否は変わりません。
+**Status** は処理中に更新されます。`Not enrolled` は登録ファイルが見つからない状態、`Preparing` は準備中、`Separating` は分離中です。`Raw: preparing` や `Raw: engine` など `Raw` で始まる表示は原音が通っていることを示します。`Muted` は無音です。表示に応じて WAV の形式、モデルの同梱、サンプルレート、処理負荷を確認してください。ホスト側で表示値を選択しても分離の可否は変わりません。
 
 ## 録音から話者の声を抽出する
 
@@ -71,7 +84,7 @@ cargo test --locked --manifest-path voice-check/Cargo.toml
 cargo test --locked --manifest-path voice-filter/Cargo.toml --no-default-features --features au,rt-paranoid
 ```
 
-実モデルのテストは、`VOXLOCK_MODEL_DIR` にモデル2個が入ったディレクトリを指定して実行します。
+実モデルのテストは `VOXLOCK_MODEL_DIR` にモデル2個が入ったディレクトリを指定して実行します。
 
 ```bash
 VOXLOCK_MODEL_DIR="${VOICE_DATA:?}/sherpa-onnx-voxlock-int8" \

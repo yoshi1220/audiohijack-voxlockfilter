@@ -20,6 +20,16 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some(Stamp(m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
 }
 
+// Check the reference first. Revoke queued results before dropping the
+// engine, without undoing a concurrent reset or shutdown.
+fn changed(q: &Queue, from: u8, files: [&Path; 3], before: &[Option<Stamp>; 3]) -> bool {
+    if files.iter().zip(before).any(|(p, old)| stamp(p) != *old) {
+        let _ = q.state.compare_exchange(from, CHANGED, AcqRel, Acquire);
+        return true;
+    }
+    false
+}
+
 pub fn run(q: &Queue, factor: usize, dir: Option<PathBuf>, file: Option<PathBuf>) {
     while q.state.load(Acquire) != STOP {
         if q.state.load(Acquire) != RESET {
@@ -45,8 +55,8 @@ fn stream(
     let dir = dir.ok_or((RESET, MODEL))?;
     let enroll = dir.join("enroll.onnx");
     let chunk = dir.join("chunk_int8.onnx");
-    let stamps = || [stamp(file), stamp(&enroll), stamp(&chunk)];
-    let before = stamps();
+    let files = [file, enroll.as_path(), chunk.as_path()];
+    let before = files.map(stamp);
     if before[0].is_none() {
         return Err((RESET, MISSING));
     }
@@ -64,8 +74,8 @@ fn stream(
     let mut history = [0.0; 145];
     let mut prev = 0.0;
     let mut first = true;
-    if stamps() != before {
-        return Err((RESET, CHANGED));
+    if changed(q, RESET, files, &before) {
+        return Ok(());
     }
     if q.state
         .compare_exchange(RESET, READY, AcqRel, Acquire)
@@ -85,8 +95,8 @@ fn stream(
         }
         observed = now;
         if now.duration_since(checked) >= Duration::from_millis(40) {
-            if stamps() != before {
-                return Err((READY, CHANGED));
+            if changed(q, READY, files, &before) {
+                return Ok(());
             }
             checked = now;
         }
@@ -116,8 +126,8 @@ fn stream(
             return Err((READY, ENGINE));
         }
         first = false;
-        if stamps() != before {
-            return Err((READY, CHANGED));
+        if changed(q, READY, files, &before) {
+            return Ok(());
         }
         if q.state.load(Acquire) != READY {
             break;
@@ -139,4 +149,45 @@ fn stream(
     }
     // Never flush a live stream. Dropping the handle discards its tail.
     Ok(())
+}
+
+#[test]
+fn change_revokes_queued_audio_before_worker_cleanup() {
+    use crate::{AudioBuffer, Session};
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("reference.wav");
+    std::fs::write(&file, b"initial").unwrap();
+    let files = [file.as_path(); 3];
+    let before = files.map(stamp);
+    let mut s = Session::new(3);
+    s.q.state.store(READY, Release);
+    assert!(!changed(&s.q, READY, files, &before));
+    std::fs::write(&file, b"replaced").unwrap();
+
+    for raw in [false, true] {
+        s.q.state.store(READY, Release);
+        s.waiting = 0;
+        assert!(s.q.output.push(&[0.9; 256]));
+        assert!(changed(&s.q, READY, files, &before));
+        // No worker loop, handle destruction or queue clearing in between.
+        assert_eq!(s.q.state.load(Acquire), CHANGED);
+        let mut left = [1.; 256];
+        let mut right = left;
+        s.process(
+            &mut AudioBuffer::from_slices_checked(
+                &[&[0.2; 256], &[-0.3; 256]],
+                &mut [&mut left, &mut right],
+                256,
+            ),
+            raw,
+        );
+        assert_eq!(left, [if raw { 0.2 } else { 0. }; 256]);
+        assert_eq!(right, [if raw { -0.3 } else { 0. }; 256]);
+        assert_eq!(s.q.state.load(Acquire), RESET);
+    }
+    for state in [RESET, STOP] {
+        s.q.state.store(state, Release);
+        assert!(changed(&s.q, READY, files, &before));
+        assert_eq!(s.q.state.load(Acquire), state);
+    }
 }

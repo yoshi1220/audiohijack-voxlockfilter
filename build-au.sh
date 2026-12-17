@@ -8,7 +8,7 @@ mkdir -p target
 work=$(mktemp -d "$PWD/target/au.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 manifest="$work/manifest.txt"
-echo 'Voice Filter 0.0.1 | Apple Silicon | verified 2026-12-17' > "$manifest"
+echo 'Voice Filter 0.0.2 | Apple Silicon | assets verified 2026-12-17' > "$manifest"
 
 verify() {
     local actual

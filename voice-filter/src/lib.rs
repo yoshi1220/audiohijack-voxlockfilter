@@ -1,4 +1,5 @@
-//! A registered speaker or silence. The real-time path never forwards input.
+//! Separate a registered speaker. Unavailable frames are silent unless the
+//! user explicitly enables the raw microphone fallback.
 mod ffi;
 mod ring;
 mod worker;
@@ -12,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 use truce::prelude::*;
-use truce_gui_types::layout::{GridLayout, dropdown, widgets};
+use truce_gui_types::layout::{GridLayout, dropdown, toggle, widgets};
 
 const RESET: u8 = 0;
 const READY: u8 = 1;
@@ -41,6 +42,20 @@ pub enum Status {
     Rate,
     #[name = "Muted: audio"]
     Audio,
+    #[name = "Raw: no WAV"]
+    RawMissing,
+    #[name = "Raw: preparing"]
+    RawPreparing,
+    #[name = "Raw: WAV"]
+    RawInvalid,
+    #[name = "Raw: model"]
+    RawModel,
+    #[name = "Raw: engine"]
+    RawError,
+    #[name = "Raw: rate"]
+    RawRate,
+    #[name = "Raw: audio"]
+    RawAudio,
 }
 
 // The native model consumes 128 samples (8 ms) at a time.
@@ -101,6 +116,8 @@ pub struct VoiceFilterParams {
     pub status: EnumParam<Status>,
     #[param(name = "Batch", default = 10)]
     pub batch: EnumParam<Batch>,
+    #[param(name = "Raw Fallback", default = false)]
+    pub raw_fallback: BoolParam,
 }
 
 struct Queue {
@@ -202,7 +219,18 @@ impl Session {
         self.retry = 0;
         let _ = self.q.state.compare_exchange(from, RESET, AcqRel, Acquire);
     }
-    fn process(&mut self, b: &mut AudioBuffer) -> Status {
+    fn process(&mut self, b: &mut AudioBuffer, raw: bool) -> Status {
+        let separated = self.separate(b);
+        let status = write_output(b, separated, raw);
+        // A replacement may have been detected while copying the output.
+        if self.q.state.load(Acquire) == CHANGED {
+            self.restart(CHANGED);
+            return write_output(b, Err(Status::Preparing), raw);
+        }
+        status
+    }
+    // Only a suffix may be ready when the startup delay ends mid-block.
+    fn separate(&mut self, b: &AudioBuffer) -> Result<&[f32], Status> {
         let n = b.num_samples();
         let channels = b.num_input_channels();
         let valid = n <= self.input.len()
@@ -218,7 +246,6 @@ impl Session {
                 }
             }
         }
-        silence(b);
         if state != READY {
             self.last = None;
             self.waiting = self.delay;
@@ -228,13 +255,13 @@ impl Session {
                     self.restart(state);
                 }
             }
-            return match state {
+            return Err(match state {
                 RESET | CHANGED => Status::Preparing,
                 MISSING => Status::Missing,
                 BAD_WAV => Status::Invalid,
                 MODEL => Status::Model,
                 _ => Status::Error,
-            };
+            });
         }
         let now = Instant::now();
         let beat = self.q.heartbeat.load(Acquire);
@@ -252,29 +279,66 @@ impl Session {
             || !self.q.input.push(&self.input[..n])
         {
             self.restart(READY);
-            return Status::Audio;
+            return Err(Status::Audio);
         }
         self.channels = channels;
         self.last = Some(now);
         let skip = self.waiting.min(n);
         self.waiting -= skip;
         if skip == n {
-            return Status::Preparing;
+            return Err(Status::Preparing);
         }
-        let processed = &mut self.output[skip..n];
-        if !self.q.output.pop(processed) || self.q.state.load(Acquire) != READY {
+        if !self.q.output.pop(&mut self.output[skip..n]) || self.q.state.load(Acquire) != READY {
             self.restart(READY);
-            return Status::Error;
+            return Err(Status::Error);
         }
-        for c in 0..b.num_output_channels() {
-            b.output(c)[skip..].copy_from_slice(processed);
-        }
-        Status::Active
+        Ok(&self.output[skip..n])
     }
 }
-fn silence(b: &mut AudioBuffer) {
+
+fn write_output(b: &mut AudioBuffer, separated: Result<&[f32], Status>, raw: bool) -> Status {
+    let (processed, status) = match separated {
+        Ok(samples) => (samples, Status::Active),
+        Err(reason) => (&[][..], reason),
+    };
+    let skip = b.num_samples() - processed.len();
+    let pass = raw && skip != 0;
+    let channels = b.num_input_channels();
+    // Truce snapshots aliased inputs (supports_in_place defaults to false).
+    // Always use the current, unmixed channels, never queued audio.
+    if pass
+        && (!matches!(channels, 1 | 2)
+            || !(0..channels).all(|c| {
+                let input = b.input(c);
+                input.len() >= skip && input[..skip].iter().all(|x| x.is_finite())
+            }))
+    {
+        for c in 0..b.num_output_channels() {
+            b.output(c).fill(0.0);
+        }
+        return Status::Audio;
+    }
     for c in 0..b.num_output_channels() {
-        b.output(c).fill(0.0);
+        if pass && c < 2 {
+            let (input, output) = b.io_pair(c.min(channels - 1), c);
+            output[..skip].copy_from_slice(&input[..skip]);
+        } else {
+            b.output(c)[..skip].fill(0.0);
+        }
+        b.output(c)[skip..].copy_from_slice(processed);
+    }
+    if !pass {
+        return status;
+    }
+    match status {
+        Status::Preparing | Status::Active => Status::RawPreparing,
+        Status::Missing => Status::RawMissing,
+        Status::Invalid => Status::RawInvalid,
+        Status::Model => Status::RawModel,
+        Status::Error => Status::RawError,
+        Status::Rate => Status::RawRate,
+        Status::Audio => Status::RawAudio,
+        other => other,
     }
 }
 
@@ -312,15 +376,13 @@ impl PluginLogic for VoiceFilter {
         _: &EventList,
         _: &mut ProcessContext,
     ) -> ProcessStatus {
+        let raw = params.raw_fallback.value();
         let status = match state.session.as_mut() {
             Some(s) => {
                 s.set_batch(params.batch.index());
-                s.process(b)
+                s.process(b, raw)
             }
-            None => {
-                silence(b);
-                Status::Rate
-            }
+            None => write_output(b, Err(Status::Rate), raw),
         };
         params.status.set_value(status);
         ProcessStatus::Normal
@@ -330,6 +392,7 @@ impl PluginLogic for VoiceFilter {
             params,
             GridLayout::build(vec![widgets(vec![
                 dropdown(VoiceFilterParamsParamId::Batch, "Batch"),
+                toggle(VoiceFilterParamsParamId::RawFallback, "Raw Fallback"),
                 dropdown(VoiceFilterParamsParamId::Status, "Status"),
             ])]),
         )

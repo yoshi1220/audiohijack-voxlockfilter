@@ -2,13 +2,155 @@ use super::*;
 fn render(s: &mut Session, x: &[f32]) -> (Status, Vec<f32>) {
     let mut left = vec![9.0; x.len()];
     let mut right = left.clone();
-    let status = s.process(&mut AudioBuffer::from_slices_checked(
-        &[x, x],
-        &mut [&mut left, &mut right],
-        x.len(),
-    ));
+    let status = s.process(
+        &mut AudioBuffer::from_slices_checked(&[x, x], &mut [&mut left, &mut right], x.len()),
+        false,
+    );
     assert!(left == right);
     (status, left)
+}
+
+const STEREO: [[f32; 4]; 2] = [[0.2, -0.3, 0.0, 0.7], [-0.8, 0.5, 0.1, 0.0]];
+const SILENT: [[f32; 4]; 2] = [[0.0; 4]; 2];
+
+fn plugin_block(
+    state: &mut VoiceFilter,
+    params: &VoiceFilterParams,
+    inputs: &[[f32; 4]],
+) -> [[f32; 4]; 2] {
+    let channels = inputs.iter().map(|ch| &ch[..]).collect::<Vec<_>>();
+    let mut left = [9.0; 4];
+    let mut right = [9.0; 4];
+    let mut outputs = [&mut left[..], &mut right[..]];
+    let mut block = AudioBuffer::from_slices_checked(&channels, &mut outputs, 4);
+    let mut events = EventList::default();
+    let transport = TransportInfo::default();
+    let rate = if state.session.is_some() {
+        48000.0
+    } else {
+        44100.0
+    };
+    let mut context = ProcessContext::new(&transport, rate, 4, &mut events);
+    let mut process = || {
+        VoiceFilter::process(
+            state,
+            params,
+            &mut block,
+            &EventList::default(),
+            &mut context,
+        )
+    };
+    #[cfg(feature = "rt-paranoid")]
+    assert_eq!(truce::rt::audit(&mut process).1, 0);
+    #[cfg(not(feature = "rt-paranoid"))]
+    process();
+    [left, right]
+}
+
+#[test]
+fn raw_fallback_is_opt_in_and_uses_current_channels_even_on_failure() {
+    let params = VoiceFilterParams::default();
+    assert!(!params.raw_fallback.value());
+    assert!(!VoiceFilter::supports_in_place());
+    let mut state = VoiceFilter {
+        session: Some(Session::new(3)),
+    };
+    let q = state.session.as_ref().unwrap().q.clone();
+    assert!(q.output.push(&[0.9; 256]));
+    for code in [RESET, MISSING, BAD_WAV, MODEL, ENGINE, STOP, CHANGED] {
+        q.state.store(code, Release);
+        assert_eq!(plugin_block(&mut state, &params, &STEREO), SILENT);
+        q.state.store(code, Release);
+        params.raw_fallback.set_value(true);
+        assert_eq!(plugin_block(&mut state, &params, &STEREO), STEREO);
+        assert!(matches!(
+            (code, params.status.value()),
+            (RESET | CHANGED, Status::RawPreparing)
+                | (MISSING, Status::RawMissing)
+                | (BAD_WAV, Status::RawInvalid)
+                | (MODEL, Status::RawModel)
+                | (ENGINE | STOP, Status::RawError)
+        ));
+        params.raw_fallback.set_value(false);
+        assert_eq!(plugin_block(&mut state, &params, &STEREO), SILENT);
+        assert!(!q.input.pop(&mut [0.0]));
+    }
+}
+
+#[test]
+fn mono_input_and_output_use_one_sample_per_frame() {
+    let mut s = Session::new(3);
+    let mut output = [9.0; 4];
+    let mut outputs = [&mut output[..]];
+    let mut block = AudioBuffer::from_slices_checked(&[&STEREO[0]], &mut outputs, 4);
+    s.process(&mut block, true);
+    assert_eq!(block.output(0), STEREO[0]);
+    s.q.state.store(READY, Release);
+    s.waiting = 0;
+    assert!(s.q.output.push(&[0.6; 4]));
+    assert!(matches!(s.process(&mut block, true), Status::Active));
+    assert_eq!(block.output(0), [0.6; 4]);
+    let mut queued = [0.0; 4];
+    assert!(s.q.input.pop(&mut queued));
+    assert_eq!(queued, STEREO[0]);
+    assert!(!s.q.input.pop(&mut [0.0]));
+}
+
+#[test]
+fn raw_fallback_covers_only_unavailable_frames_and_keeps_inference_running() {
+    let params = VoiceFilterParams::default();
+    params.raw_fallback.set_value(true);
+    let mut s = Session::new(3);
+    s.waiting = 6;
+    let q = s.q.clone();
+    q.state.store(READY, Release);
+    assert!(q.output.push(&[0.6; 6]));
+    let mut state = VoiceFilter { session: Some(s) };
+    assert_eq!(plugin_block(&mut state, &params, &STEREO), STEREO);
+    assert_eq!(
+        plugin_block(&mut state, &params, &STEREO),
+        [[0.2, -0.3, 0.6, 0.6], [-0.8, 0.5, 0.6, 0.6]]
+    );
+    assert_eq!(plugin_block(&mut state, &params, &STEREO), [[0.6; 4]; 2]);
+    assert!(matches!(params.status.value(), Status::Active));
+    let mut queued = [0.; 12];
+    assert!(q.input.pop(&mut queued));
+    for (i, sample) in queued.iter().enumerate() {
+        assert_eq!(*sample, (STEREO[0][i % 4] + STEREO[1][i % 4]) * 0.5);
+    }
+    assert!(!q.input.pop(&mut [0.0]));
+    // Underflow, then reinitialization. Never repeat the previous result.
+    assert_eq!(plugin_block(&mut state, &params, &STEREO), STEREO);
+    assert!(matches!(params.status.value(), Status::RawError));
+    assert_eq!(q.state.load(Acquire), RESET);
+    assert_eq!(
+        plugin_block(&mut state, &params, &STEREO[..1]),
+        [STEREO[0]; 2]
+    );
+    q.state.store(READY, Release);
+    params.batch.set_index(0);
+    assert_eq!(plugin_block(&mut state, &params, &STEREO), STEREO);
+    assert_eq!(q.state.load(Acquire), RESET);
+    assert!(matches!(params.status.value(), Status::RawPreparing));
+}
+
+#[test]
+fn raw_fallback_handles_unsupported_rates_but_rejects_invalid_audio() {
+    let params = VoiceFilterParams::default();
+    let mut state = VoiceFilter::default();
+    VoiceFilter::reset(&mut state, &params, &AudioConfig::new(44100.0, 4));
+    assert_eq!(plugin_block(&mut state, &params, &STEREO), SILENT);
+    assert!(matches!(params.status.value(), Status::Rate));
+    params.raw_fallback.set_value(true);
+    assert_eq!(plugin_block(&mut state, &params, &STEREO), STEREO);
+    assert!(matches!(params.status.value(), Status::RawRate));
+    assert_eq!(plugin_block(&mut state, &params, &[]), SILENT);
+    for sample in [f32::INFINITY, f32::NAN] {
+        let mut invalid = STEREO;
+        invalid[1][3] = sample;
+        assert_eq!(plugin_block(&mut state, &params, &invalid), SILENT);
+        assert!(matches!(params.status.value(), Status::Audio));
+    }
 }
 
 #[test]
@@ -25,7 +167,7 @@ fn mute_blocks_pre_enrollment_and_stale_output() {
 #[test]
 fn stalled_worker_and_full_input_discard_queued_audio() {
     for index in [0, 10, 20] {
-        for stall in [true, false] {
+        for (stall, raw) in [(true, false), (false, false), (true, true), (false, true)] {
             let mut s = Session::new(3);
             s.set_batch(index);
             s.q.state.store(READY, Release);
@@ -38,11 +180,19 @@ fn stalled_worker_and_full_input_discard_queued_audio() {
                 while s.q.input.push(&[0.1; 256]) {}
             }
             s.last = Some(Instant::now());
-            let (status, out) = render(&mut s, &[0.5; 256]);
-            assert!(matches!(status, Status::Audio));
-            assert_eq!(out, [0.0; 256]);
-            assert_eq!(s.q.state.load(Acquire), RESET);
-            assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
+            let params = VoiceFilterParams::default();
+            params.batch.set_index(index);
+            params.raw_fallback.set_value(raw);
+            let q = s.q.clone();
+            let mut state = VoiceFilter { session: Some(s) };
+            let expected = if raw { STEREO } else { SILENT };
+            assert_eq!(plugin_block(&mut state, &params, &STEREO), expected);
+            assert!(matches!(
+                (raw, params.status.value()),
+                (true, Status::RawAudio) | (false, Status::Audio)
+            ));
+            assert_eq!(q.state.load(Acquire), RESET);
+            assert_eq!(plugin_block(&mut state, &params, &STEREO), expected);
         }
     }
 }
@@ -114,7 +264,7 @@ fn rt_safe() {
         let mut outputs = [out.as_mut_slice()];
         let inputs = [x.as_slice()];
         let mut buffer = AudioBuffer::from_slices_checked(&inputs, &mut outputs, 256);
-        let (status, n) = truce::rt::audit(|| s.process(&mut buffer));
+        let (status, n) = truce::rt::audit(|| s.process(&mut buffer, false));
         assert_eq!(n, 0);
         assert_eq!(
             out,

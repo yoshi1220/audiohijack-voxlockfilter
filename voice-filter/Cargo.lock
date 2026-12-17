@@ -2398,7 +2398,7 @@ dependencies = [
 
 [[package]]
 name = "voice-filter"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "tempfile",
  "truce",
