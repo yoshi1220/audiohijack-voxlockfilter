@@ -6,7 +6,6 @@ use std::sync::atomic::{
 };
 
 const SIZE: usize = 65536;
-#[derive(Default)]
 pub struct Ring {
     data: Vec<AtomicU32>,
     read: AtomicUsize,
@@ -17,7 +16,8 @@ impl Ring {
     pub fn new() -> Self {
         Self {
             data: (0..SIZE).map(|_| AtomicU32::default()).collect(),
-            ..Self::default()
+            read: AtomicUsize::new(0),
+            write: AtomicUsize::new(0),
         }
     }
 

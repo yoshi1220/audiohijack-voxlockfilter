@@ -47,45 +47,50 @@ fn normalize(value: i16) -> f32 {
     f32::from(value) / 32768.0
 }
 
-// Center a windowed low-pass filter at each retained sample so the
-// offline excerpt needs no group-delay compensation. Extend its endpoints.
-pub fn lowpass_48k() -> [f64; 145] {
+/// Group delay of the anti-aliasing filter, in 48 kHz input frames.
+pub const LOWPASS_DELAY: usize = 72;
+pub type Lowpass48k = [f64; 2 * LOWPASS_DELAY + 1];
+
+pub fn lowpass_48k() -> Lowpass48k {
     use std::f64::consts::PI;
-    const HALF: usize = 72;
     const CUTOFF: f64 = 7_000.0 / 48_000.0;
-    let mut taps = [0.0; 2 * HALF + 1];
-    for (i, tap) in taps.iter_mut().enumerate() {
-        let x = i as f64 - HALF as f64;
-        let angle = PI * x / HALF as f64;
+    let taps: Lowpass48k = std::array::from_fn(|i| {
+        let x = i as f64 - LOWPASS_DELAY as f64;
+        let angle = PI * x / LOWPASS_DELAY as f64;
         let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos();
-        *tap = if x == 0.0 {
+        if x == 0.0 {
             2.0 * CUTOFF
         } else {
             window * (2.0 * PI * CUTOFF * x).sin() / (PI * x)
-        };
-    }
+        }
+    });
     let sum = taps.iter().sum::<f64>();
     taps.map(|x| x / sum)
 }
 
+/// Use complete windows only. The caller supplies either live history or
+/// endpoint padding for an offline recording.
+pub fn decimate_48k<'a>(
+    samples: &'a [f32],
+    taps: &'a Lowpass48k,
+) -> impl Iterator<Item = f32> + 'a {
+    samples.windows(taps.len()).step_by(3).map(move |frame| {
+        let value = frame
+            .iter()
+            .zip(taps)
+            .map(|(&x, h)| f64::from(x) * h)
+            .sum::<f64>();
+        value as f32
+    })
+}
+
 fn downsample_48k(samples: &[f32]) -> Vec<f32> {
-    let taps = lowpass_48k();
-    const HALF: usize = 72;
-    let mut padded = vec![samples[0]; HALF];
+    // Center the filter so the excerpt needs no delay compensation.
+    let mut padded = Vec::with_capacity(samples.len() + 2 * LOWPASS_DELAY);
+    padded.resize(LOWPASS_DELAY, samples[0]);
     padded.extend_from_slice(samples);
-    padded.resize(padded.len() + HALF, samples[samples.len() - 1]);
-    padded
-        .windows(taps.len())
-        .step_by(3)
-        .map(|frame| {
-            let value = frame
-                .iter()
-                .zip(&taps)
-                .map(|(&x, h)| f64::from(x) * h)
-                .sum::<f64>();
-            value as f32
-        })
-        .collect()
+    padded.resize(padded.len() + LOWPASS_DELAY, samples[samples.len() - 1]);
+    decimate_48k(&padded, &lowpass_48k()).collect()
 }
 
 pub fn prepare_reference(path: &Path, window_ms: Option<(u32, u32)>) -> Result<Reference> {

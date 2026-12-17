@@ -1,13 +1,14 @@
-use crate::{BAD_WAV, CHANGED, ENGINE, MISSING, MODEL, Queue, READY, RESET, STOP};
+use crate::{BAD_WAV, ENGINE, MISSING, MODEL, Queue, READY, RELOAD, RESET, STOP};
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::Ordering::{AcqRel, Acquire, Release},
+    sync::atomic::Ordering::{Acquire, Release},
     thread,
     time::{Duration, Instant},
 };
 use voice_check::{separation, wav};
 
 const BLOCK: usize = crate::MAX_HOPS * crate::HOP;
+const WORKER_TIMEOUT: Duration = Duration::from_millis(350);
 
 #[derive(PartialEq)]
 struct Stamp(u64, u64, i64, i64);
@@ -20,69 +21,186 @@ fn stamp(path: &Path) -> Option<Stamp> {
     Some(Stamp(m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
 }
 
-// Check the reference first. Revoke queued results before dropping the
-// engine, without undoing a concurrent reset or shutdown.
-fn changed(q: &Queue, from: u8, files: [&Path; 3], before: &[Option<Stamp>; 3]) -> bool {
-    if files.iter().zip(before).any(|(p, old)| stamp(p) != *old) {
-        let _ = q.state.compare_exchange(from, CHANGED, AcqRel, Acquire);
-        return true;
+struct Sources<'a> {
+    paths: [&'a Path; 3],
+    before: [Option<Stamp>; 3],
+}
+
+impl<'a> Sources<'a> {
+    fn snapshot(paths: [&'a Path; 3]) -> Self {
+        Self {
+            paths,
+            before: paths.map(stamp),
+        }
     }
-    false
+
+    fn open(&self) -> Result<separation::Registered, u8> {
+        let [voice, enroll, chunk] = self.paths;
+        if self.before[0].is_none() {
+            return Err(MISSING);
+        }
+        if self.before.iter().any(Option::is_none) {
+            return Err(MODEL);
+        }
+        let reference = wav::prepare_reference(voice, None).map_err(|_| BAD_WAV)?;
+        separation::create(enroll, chunk, &reference).map_err(|_| MODEL)
+    }
+
+    fn revoke_if_changed(&self, q: &Queue, from: u8) -> bool {
+        if self
+            .paths
+            .iter()
+            .zip(&self.before)
+            .any(|(p, old)| stamp(p) != *old)
+        {
+            q.transition(from, RELOAD);
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+struct Retry {
+    failure: Option<u8>,
+    delay: Duration,
+}
+
+impl Retry {
+    fn next_delay(&mut self, failure: u8) -> Duration {
+        self.delay = if self.failure == Some(failure) {
+            (self.delay * 2).min(Duration::from_secs(16))
+        } else {
+            Duration::from_secs(1)
+        };
+        self.failure = Some(failure);
+        self.delay
+    }
+
+    fn wait(&mut self, q: &Queue, failure: u8, files: &Sources<'_>) {
+        let deadline = Instant::now() + self.next_delay(failure);
+        while q.state.load(Acquire) == failure {
+            // Recheck cheap metadata even when full verification is backed off.
+            if files.revoke_if_changed(q, failure) {
+                *self = Self::default();
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // Wait for the callback to hand the queues back before retrying.
+                q.transition(failure, RELOAD);
+                return;
+            }
+            thread::park_timeout(remaining.min(Duration::from_millis(100)));
+        }
+    }
 }
 
 pub fn run(q: &Queue, factor: usize, dir: Option<PathBuf>, file: Option<PathBuf>) {
-    while q.state.load(Acquire) != STOP {
-        if q.state.load(Acquire) != RESET {
-            thread::sleep(Duration::from_millis(5));
-            continue;
+    let Some(file) = file else {
+        q.transition(RESET, MISSING);
+        return;
+    };
+    let Some(dir) = dir else {
+        q.transition(RESET, MODEL);
+        return;
+    };
+    let enroll = dir.join("enroll.onnx");
+    let chunk = dir.join("chunk_int8.onnx");
+    let mut retry = Retry::default();
+    loop {
+        match q.state.load(Acquire) {
+            STOP => return,
+            RESET => {}
+            _ => {
+                thread::park_timeout(Duration::from_millis(5));
+                continue;
+            }
         }
         q.input.clear();
         q.output.clear();
-        let result = stream(q, factor, dir.as_deref(), file.as_deref());
-        if let Err((expected, error)) = result {
-            let _ = q.state.compare_exchange(expected, error, AcqRel, Acquire);
+        let files = Sources::snapshot([&file, &enroll, &chunk]);
+        match files.open() {
+            Ok(mut engine) => {
+                retry = Retry::default();
+                stream(q, factor, &files, &mut engine);
+            }
+            Err(error) => {
+                q.transition(RESET, error);
+            }
+        }
+        let state = q.state.load(Acquire);
+        if matches!(state, MISSING | BAD_WAV | MODEL | ENGINE) {
+            retry.wait(q, state, &files);
         }
     }
 }
 
-fn stream(
-    q: &Queue,
+// The engine is borrowed by stream(). Revoke READY on any unexpected
+// return or unwind, before the caller can start destroying the engine.
+struct ReadyGuard<'a>(&'a Queue);
+
+impl Drop for ReadyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.transition(READY, ENGINE);
+    }
+}
+
+struct InputBlock {
+    samples: Vec<f32>,
+    mono: Vec<f32>,
+    taps: wav::Lowpass48k,
     factor: usize,
-    dir: Option<&Path>,
-    file: Option<&Path>,
-) -> Result<(), (u8, u8)> {
-    let file = file.ok_or((RESET, MISSING))?;
-    let dir = dir.ok_or((RESET, MODEL))?;
-    let enroll = dir.join("enroll.onnx");
-    let chunk = dir.join("chunk_int8.onnx");
-    let files = [file, enroll.as_path(), chunk.as_path()];
-    let before = files.map(stamp);
-    if before[0].is_none() {
-        return Err((RESET, MISSING));
+}
+
+impl InputBlock {
+    fn new(factor: usize) -> Self {
+        let taps = wav::lowpass_48k();
+        Self {
+            samples: if factor == 1 {
+                Vec::new()
+            } else {
+                vec![0.0; BLOCK * factor + taps.len() - factor]
+            },
+            mono: vec![0.0; BLOCK],
+            taps,
+            factor,
+        }
     }
-    if before.iter().any(Option::is_none) {
-        return Err((RESET, MODEL));
+
+    fn read(&mut self, input: &crate::Ring, n: usize) -> Option<&[f32]> {
+        if self.factor == 1 {
+            return input.pop(&mut self.mono[..n]).then_some(&self.mono[..n]);
+        }
+        // Keep the history once per block. The first window ends at the
+        // third new sample, exactly as in the sample-by-sample filter.
+        let history = self.taps.len() - self.factor;
+        let frames = n * self.factor;
+        let block = &mut self.samples[..history + frames];
+        if !input.pop(&mut block[history..]) {
+            return None;
+        }
+        for (x, value) in self.mono[..n]
+            .iter_mut()
+            .zip(wav::decimate_48k(block, &self.taps))
+        {
+            *x = value;
+        }
+        block.copy_within(frames.., 0);
+        Some(&self.mono[..n])
     }
-    let reference = wav::prepare_reference(file, None).map_err(|_| (RESET, BAD_WAV))?;
-    let mut engine = separation::create(&enroll, &chunk, &reference).map_err(|_| (RESET, MODEL))?;
-    drop(reference);
-    let mut input = vec![0.0; BLOCK * factor];
-    let mut mono = vec![0.0; BLOCK];
+}
+
+fn stream(q: &Queue, factor: usize, files: &Sources<'_>, engine: &mut separation::Registered) {
+    let mut input = InputBlock::new(factor);
     let mut output = Vec::with_capacity(BLOCK * 2);
     let mut host = Vec::with_capacity(BLOCK * 2 * factor);
-    let taps = wav::lowpass_48k();
-    let mut history = [0.0; 145];
     let mut prev = 0.0;
     let mut first = true;
-    if changed(q, RESET, files, &before) {
-        return Ok(());
+    if files.revoke_if_changed(q, RESET) || !q.transition(RESET, READY) {
+        return;
     }
-    if q.state
-        .compare_exchange(RESET, READY, AcqRel, Acquire)
-        .is_err()
-    {
-        return Ok(());
-    }
+    let _ready = ReadyGuard(q);
     // Read after publishing READY. A concurrent setting change revokes
     // READY before the callback consumes any old result.
     let batch = q.hops.load(Acquire) * crate::HOP;
@@ -90,46 +208,31 @@ fn stream(
     let mut checked = observed;
     while q.state.load(Acquire) == READY {
         let now = Instant::now();
-        if now.duration_since(observed) > Duration::from_millis(350) {
-            return Err((READY, ENGINE));
+        if now.duration_since(observed) > WORKER_TIMEOUT {
+            return;
         }
         observed = now;
         if now.duration_since(checked) >= Duration::from_millis(40) {
-            if changed(q, READY, files, &before) {
-                return Ok(());
+            if files.revoke_if_changed(q, READY) {
+                return;
             }
             checked = now;
         }
         let n = if first { crate::HOP } else { batch };
-        if !q.input.pop(&mut input[..n * factor]) {
+        let Some(mono) = input.read(&q.input, n) else {
             thread::sleep(Duration::from_millis(2));
             continue;
-        }
-        if factor == 1 {
-            mono[..n].copy_from_slice(&input[..n]);
-        } else {
-            for (x, frame) in mono[..n].iter_mut().zip(input.as_chunks::<3>().0) {
-                history.copy_within(3.., 0);
-                history[142..].copy_from_slice(frame);
-                *x = history
-                    .iter()
-                    .zip(taps.iter())
-                    .map(|(&s, h)| f64::from(s) * h)
-                    .sum::<f64>() as f32;
-            }
-        }
+        };
         output.clear();
-        engine
-            .run(&mono[..n], &mut output)
-            .map_err(|_| (READY, ENGINE))?;
-        if first && !output.is_empty() {
-            return Err((READY, ENGINE));
+        if engine.run(mono, &mut output).is_err() || (first && !output.is_empty()) {
+            return;
         }
         first = false;
-        if changed(q, READY, files, &before) {
-            return Ok(());
-        }
-        if q.state.load(Acquire) != READY {
+        // Discard a late result before publishing it or updating the heartbeat.
+        if files.revoke_if_changed(q, READY)
+            || q.state.load(Acquire) != READY
+            || observed.elapsed() > WORKER_TIMEOUT
+        {
             break;
         }
         host.clear();
@@ -143,12 +246,93 @@ fn stream(
             prev = x;
         }
         if !q.output.push(&host) {
-            return Err((READY, ENGINE));
+            return;
         }
         q.heartbeat.fetch_add(1, Release);
     }
     // Never flush a live stream. Dropping the handle discards its tail.
-    Ok(())
+}
+
+#[test]
+fn repeated_failures_back_off_until_a_file_changes() {
+    let mut retry = Retry::default();
+    for seconds in [1, 2, 4, 8, 16, 16] {
+        assert_eq!(retry.next_delay(MODEL), Duration::from_secs(seconds));
+    }
+    assert_eq!(retry.next_delay(BAD_WAV), Duration::from_secs(1));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("voice.wav");
+    let files = Sources::snapshot([&file; 3]);
+    std::fs::write(&file, b"replacement").unwrap();
+    let q = Queue::new();
+    q.state.store(BAD_WAV, Release);
+    retry.wait(&q, BAD_WAV, &files);
+    assert_eq!(q.state.load(Acquire), RELOAD);
+    assert_eq!(retry.next_delay(BAD_WAV), Duration::from_secs(1));
+}
+
+#[test]
+fn engine_failure_revokes_output_but_preserves_concurrent_shutdown_or_reset() {
+    let mut s = crate::Session::new(3);
+    for state in [READY, STOP, RESET, RELOAD] {
+        s.q.state.store(READY, Release);
+        let guard = ReadyGuard(&s.q);
+        s.q.state.store(state, Release);
+        drop(guard);
+        assert_eq!(
+            s.q.state.load(Acquire),
+            if state == READY { ENGINE } else { state }
+        );
+    }
+    s.q.state.store(READY, Release);
+    s.waiting = 0;
+    assert!(s.q.output.push(&[0.9; 4]));
+    drop(ReadyGuard(&s.q));
+    let mut output = [0.9; 4];
+    for raw in [false, true] {
+        let mut outputs = [&mut output[..]];
+        let mut b = crate::AudioBuffer::from_slices_checked(&[&[0.2; 4]], &mut outputs, 4);
+        s.process(&mut b, raw);
+        assert_eq!(output, [if raw { 0.2 } else { 0.0 }; 4]);
+    }
+}
+
+#[test]
+fn input_blocks_preserve_filter_history_and_phase_across_short_reads() {
+    let sizes = [crate::HOP, 1, 17, BLOCK, 37];
+    let n = sizes.iter().sum::<usize>();
+    for factor in [1, 3] {
+        let mut block = InputBlock::new(factor);
+        let input = crate::Ring::new();
+        let samples: Vec<_> = (0..n * factor).map(|i| (i as f32 * 0.04).sin()).collect();
+        let mut pos = 0;
+        let mut out = Vec::new();
+        for count in sizes {
+            let end = pos + count * factor;
+            assert!(input.push(&samples[pos..end - 1]));
+            assert!(block.read(&input, count).is_none());
+            assert!(input.push(&samples[end - 1..end]));
+            out.extend_from_slice(block.read(&input, count).unwrap());
+            pos = end;
+        }
+        if factor == 1 {
+            assert!(out == samples);
+            continue;
+        }
+        // Independent reference: advance the filter by one output at a time.
+        let taps = wav::lowpass_48k();
+        let mut history = [0.0; 145];
+        for (dst, frame) in out.iter().zip(samples.as_chunks::<3>().0) {
+            history.copy_within(3.., 0);
+            history[142..].copy_from_slice(frame);
+            let expected = history
+                .iter()
+                .zip(&taps)
+                .map(|(&x, h)| f64::from(x) * h)
+                .sum::<f64>() as f32;
+            assert_eq!(dst.to_bits(), expected.to_bits());
+        }
+    }
 }
 
 #[test]
@@ -157,20 +341,19 @@ fn change_revokes_queued_audio_before_worker_cleanup() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("reference.wav");
     std::fs::write(&file, b"initial").unwrap();
-    let files = [file.as_path(); 3];
-    let before = files.map(stamp);
+    let files = Sources::snapshot([file.as_path(); 3]);
     let mut s = Session::new(3);
     s.q.state.store(READY, Release);
-    assert!(!changed(&s.q, READY, files, &before));
+    assert!(!files.revoke_if_changed(&s.q, READY));
     std::fs::write(&file, b"replaced").unwrap();
 
     for raw in [false, true] {
         s.q.state.store(READY, Release);
         s.waiting = 0;
         assert!(s.q.output.push(&[0.9; 256]));
-        assert!(changed(&s.q, READY, files, &before));
+        assert!(files.revoke_if_changed(&s.q, READY));
         // No worker loop, handle destruction or queue clearing in between.
-        assert_eq!(s.q.state.load(Acquire), CHANGED);
+        assert_eq!(s.q.state.load(Acquire), RELOAD);
         let mut left = [1.; 256];
         let mut right = left;
         s.process(
@@ -187,7 +370,7 @@ fn change_revokes_queued_audio_before_worker_cleanup() {
     }
     for state in [RESET, STOP] {
         s.q.state.store(state, Release);
-        assert!(changed(&s.q, READY, files, &before));
+        assert!(files.revoke_if_changed(&s.q, READY));
         assert_eq!(s.q.state.load(Acquire), state);
     }
 }

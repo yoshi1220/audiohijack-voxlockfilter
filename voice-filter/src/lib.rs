@@ -14,6 +14,7 @@ use std::{
 };
 use truce::prelude::*;
 use truce_gui_types::layout::{GridLayout, dropdown, toggle, widgets};
+use voice_check::{separation::HOP, wav};
 
 const RESET: u8 = 0;
 const READY: u8 = 1;
@@ -21,7 +22,9 @@ const MISSING: u8 = 2;
 const BAD_WAV: u8 = 3;
 const MODEL: u8 = 4;
 const ENGINE: u8 = 5;
-const CHANGED: u8 = 6;
+// The worker requests a reload on a file change or after a retry delay.
+// Only the audio thread may acknowledge it by transitioning to RESET.
+const RELOAD: u8 = 6;
 const STOP: u8 = 7;
 
 #[derive(ParamEnum)]
@@ -62,7 +65,8 @@ pub enum Status {
 const MIN_HOPS: usize = 10;
 const MAX_HOPS: usize = 30;
 const DEFAULT_HOPS: usize = 20;
-const HOP: usize = 128;
+const MAX_BLOCK_FRAMES: usize = 8192;
+const CALLBACK_TIMEOUT: Duration = Duration::from_millis(220);
 
 #[derive(ParamEnum)]
 pub enum Batch {
@@ -137,6 +141,13 @@ impl Queue {
             hops: AtomicUsize::new(DEFAULT_HOPS),
         }
     }
+
+    // Neither side may undo a concurrent reset or shutdown.
+    fn transition(&self, from: u8, to: u8) -> bool {
+        self.state
+            .compare_exchange(from, to, AcqRel, Acquire)
+            .is_ok()
+    }
 }
 
 struct Session {
@@ -146,7 +157,7 @@ struct Session {
     delay: usize,
     waiting: usize,
     last: Option<Instant>,
-    retry: usize,
+    last_frames: usize,
     input: Vec<f32>,
     output: Vec<f32>,
     channels: usize,
@@ -157,6 +168,7 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.q.state.store(STOP, Release);
         if let Some(worker) = self.worker.take() {
+            worker.thread().unpark();
             let _ = worker.join();
         }
     }
@@ -171,9 +183,9 @@ impl Session {
             delay,
             waiting: delay,
             last: None,
-            retry: 0,
-            input: vec![0.0; 8192],
-            output: vec![0.0; 8192],
+            last_frames: 0,
+            input: vec![0.0; MAX_BLOCK_FRAMES],
+            output: vec![0.0; MAX_BLOCK_FRAMES],
             channels: 0,
             beat: 0,
             last_progress: Instant::now(),
@@ -191,9 +203,10 @@ impl Session {
         }
         self.delay = Self::delay_frames(self.factor, hops);
         self.q.hops.store(hops, Release);
-        self.restart(READY);
+        self.restart();
     }
-    fn start(&mut self, factor: usize) {
+    fn start(&mut self) {
+        let factor = self.factor;
         let q = self.q.clone();
         self.worker = thread::Builder::new()
             .name("VoxLock".into())
@@ -213,85 +226,115 @@ impl Session {
             self.q.state.store(STOP, Release);
         }
     }
-    fn restart(&mut self, from: u8) {
+    fn restart(&mut self) {
         self.last = None;
         self.waiting = self.delay;
-        self.retry = 0;
-        let _ = self.q.state.compare_exchange(from, RESET, AcqRel, Acquire);
+        self.q.transition(READY, RESET);
     }
+
+    fn ensure_ready(&mut self) -> Result<(), Status> {
+        let state = self.q.state.load(Acquire);
+        if state == READY {
+            return Ok(());
+        }
+        self.last = None;
+        self.waiting = self.delay;
+        Err(match state {
+            RELOAD => {
+                self.q.transition(RELOAD, RESET);
+                Status::Preparing
+            }
+            RESET => Status::Preparing,
+            MISSING => Status::Missing,
+            BAD_WAV => Status::Invalid,
+            MODEL => Status::Model,
+            _ => Status::Error,
+        })
+    }
+
     fn process(&mut self, b: &mut AudioBuffer, raw: bool) -> Status {
-        let separated = self.separate(b);
-        let status = write_output(b, separated, raw);
-        // A replacement may have been detected while copying the output.
-        if self.q.state.load(Acquire) == CHANGED {
-            self.restart(CHANGED);
-            return write_output(b, Err(Status::Preparing), raw);
+        let samples = match self.separate(b) {
+            Ok(samples) => samples,
+            Err(reason) => return write_output(b, Err(reason), raw),
+        };
+        let status = write_output(b, Ok(samples), raw);
+        // A file change or engine failure may race the copy to the host.
+        if let Err(reason) = self.ensure_ready() {
+            return write_output(b, Err(reason), raw);
         }
         status
     }
+
+    fn callback_timed_out(&self, now: Instant) -> bool {
+        self.last.is_some_and(|last| {
+            let elapsed = now.duration_since(last);
+            if elapsed <= CALLBACK_TIMEOUT {
+                return false;
+            }
+            // At 16 kHz a single 4096-frame block already takes 256 ms.
+            // Allow scheduling jitter without loosening the normal timeout.
+            let block = Duration::from_micros(
+                self.last_frames as u64 * 1_000_000 / (u64::from(wav::RATE) * self.factor as u64),
+            );
+            elapsed > block + Duration::from_millis(20)
+        })
+    }
+
+    fn copy_mono(&mut self, b: &AudioBuffer) -> bool {
+        let n = b.num_samples();
+        let channels = b.num_input_channels();
+        if n > self.input.len()
+            || !matches!(channels, 1 | 2)
+            || b.num_output_channels() == 0
+            || (0..channels).any(|c| b.input(c).len() != n)
+        {
+            return false;
+        }
+        let mono = &mut self.input[..n];
+        if channels == 1 {
+            mono.copy_from_slice(b.input(0));
+        } else {
+            for ((x, left), right) in mono.iter_mut().zip(b.input(0)).zip(b.input(1)) {
+                *x = 0.5 * *left + 0.5 * *right;
+            }
+        }
+        mono.iter().all(|v| v.is_finite())
+    }
+
     // Only a suffix may be ready when the startup delay ends mid-block.
     fn separate(&mut self, b: &AudioBuffer) -> Result<&[f32], Status> {
         let n = b.num_samples();
         let channels = b.num_input_channels();
-        let valid = n <= self.input.len()
-            && matches!(channels, 1 | 2)
-            && b.num_output_channels() != 0
-            && (0..channels).all(|c| b.input(c).len() == n);
-        let state = self.q.state.load(Acquire);
-        if state == READY && valid {
-            self.input[..n].copy_from_slice(b.input(0));
-            if channels == 2 {
-                for (x, y) in self.input[..n].iter_mut().zip(b.input(1)) {
-                    *x = 0.5 * *x + 0.5 * *y;
-                }
-            }
-        }
-        if state != READY {
-            self.last = None;
-            self.waiting = self.delay;
-            if state != RESET && state != STOP {
-                self.retry = self.retry.saturating_add(n);
-                if state == CHANGED || self.retry >= self.delay * 3 {
-                    self.restart(state);
-                }
-            }
-            return Err(match state {
-                RESET | CHANGED => Status::Preparing,
-                MISSING => Status::Missing,
-                BAD_WAV => Status::Invalid,
-                MODEL => Status::Model,
-                _ => Status::Error,
-            });
-        }
+        self.ensure_ready()?;
         let now = Instant::now();
         let beat = self.q.heartbeat.load(Acquire);
         if self.last.is_none() || beat != self.beat {
             self.last_progress = now;
             self.beat = beat;
         }
-        if !valid
-            || self.last.is_some_and(|last| {
-                now.duration_since(last) > Duration::from_millis(220) || channels != self.channels
-            })
-            || self.input[..n].iter().any(|v| !v.is_finite())
+        if self.callback_timed_out(now)
+            || (self.last.is_some() && channels != self.channels)
             || now.duration_since(self.last_progress)
                 > Duration::from_millis((self.delay / self.factor / 16) as u64)
+            || !self.copy_mono(b)
             || !self.q.input.push(&self.input[..n])
         {
-            self.restart(READY);
+            self.restart();
             return Err(Status::Audio);
         }
         self.channels = channels;
         self.last = Some(now);
+        self.last_frames = n;
         let skip = self.waiting.min(n);
         self.waiting -= skip;
         if skip == n {
             return Err(Status::Preparing);
         }
-        if !self.q.output.pop(&mut self.output[skip..n]) || self.q.state.load(Acquire) != READY {
-            self.restart(READY);
+        if !self.q.output.pop(&mut self.output[skip..n]) {
+            self.restart();
             return Err(Status::Error);
         }
+        self.ensure_ready()?;
         Ok(&self.output[skip..n])
     }
 }
@@ -360,14 +403,13 @@ impl PluginLogic for VoiceFilter {
         };
         let mut session = Session::new(factor);
         session.set_batch(params.batch.index());
-        session.start(factor);
+        session.start();
         state.session = Some(session);
     }
     fn latency(state: &Self) -> u32 {
-        state
-            .session
-            .as_ref()
-            .map_or(0, |s| (s.delay + if s.factor == 3 { 72 } else { 0 }) as u32)
+        state.session.as_ref().map_or(0, |s| {
+            (s.delay + if s.factor == 3 { wav::LOWPASS_DELAY } else { 0 }) as u32
+        })
     }
     fn process(
         state: &mut Self,

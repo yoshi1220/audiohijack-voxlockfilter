@@ -1,7 +1,7 @@
 # Adapted from the cargo-truce v7.0.2 scaffold. See THIRD-PARTY.txt.
 [package]
 name = "voice-filter"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 publish = false
 

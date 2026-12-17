@@ -57,7 +57,7 @@ fn raw_fallback_is_opt_in_and_uses_current_channels_even_on_failure() {
     };
     let q = state.session.as_ref().unwrap().q.clone();
     assert!(q.output.push(&[0.9; 256]));
-    for code in [RESET, MISSING, BAD_WAV, MODEL, ENGINE, STOP, CHANGED] {
+    for code in [RESET, MISSING, BAD_WAV, MODEL, ENGINE, STOP, RELOAD] {
         q.state.store(code, Release);
         assert_eq!(plugin_block(&mut state, &params, &STEREO), SILENT);
         q.state.store(code, Release);
@@ -65,7 +65,7 @@ fn raw_fallback_is_opt_in_and_uses_current_channels_even_on_failure() {
         assert_eq!(plugin_block(&mut state, &params, &STEREO), STEREO);
         assert!(matches!(
             (code, params.status.value()),
-            (RESET | CHANGED, Status::RawPreparing)
+            (RESET | RELOAD, Status::RawPreparing)
                 | (MISSING, Status::RawMissing)
                 | (BAD_WAV, Status::RawInvalid)
                 | (MODEL, Status::RawModel)
@@ -156,7 +156,7 @@ fn raw_fallback_handles_unsupported_rates_but_rejects_invalid_audio() {
 #[test]
 fn mute_blocks_pre_enrollment_and_stale_output() {
     let mut s = Session::new(3);
-    for code in [RESET, MISSING, BAD_WAV, MODEL, ENGINE, CHANGED, STOP] {
+    for code in [RESET, MISSING, BAD_WAV, MODEL, ENGINE, RELOAD, STOP] {
         s.q.state.store(code, Release);
         assert!(s.q.output.push(&[0.9; 256]));
         assert!(render(&mut s, &[0.5; 256]).1.iter().all(|&x| x == 0.0));
@@ -227,6 +227,32 @@ fn unreadable_reference_mutes_both_channels() {
 }
 
 #[test]
+fn long_blocks_use_the_previous_frame_count_to_detect_gaps() {
+    for (factor, frames, elapsed_ms, uninterrupted) in [
+        (1, 4096, 256, true),
+        (1, 4096, 500, false),
+        (1, 256, 250, false),
+        (3, 256, 230, false),
+        (3, 4096, 86, true),
+    ] {
+        let mut s = Session::new(factor);
+        s.q.state.store(READY, Release);
+        render(&mut s, &vec![0.1; frames]);
+        s.last = Some(Instant::now() - Duration::from_millis(elapsed_ms));
+        s.waiting = 0;
+        assert!(s.q.output.push(&[0.4; 256]));
+        s.q.heartbeat.fetch_add(1, Release);
+        let (_, out) = render(&mut s, &[0.2; 256]);
+        let expected = if uninterrupted { 0.4 } else { 0.0 };
+        assert!(out.iter().all(|&sample| sample == expected));
+        assert_eq!(
+            s.q.state.load(Acquire),
+            if uninterrupted { READY } else { RESET }
+        );
+    }
+}
+
+#[test]
 fn timing_and_faults() {
     let mut s = Session::new(3);
     s.q.state.store(READY, Release);
@@ -294,11 +320,7 @@ fn paced_stream() {
         ffi::prioritize_inference();
         worker::run(&q, 3, Some(dir), Some(voice))
     }));
-    let started = Instant::now();
-    while s.q.state.load(Acquire) == RESET && started.elapsed().as_secs() < 10 {
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(s.q.state.load(Acquire), READY);
+    await_state(&s, READY);
     let mut input: Vec<f32> = samples.iter().flat_map(|v| [*v; 3]).collect();
     input.resize(input.len() + s.delay, 0.0);
     let mut result = Vec::with_capacity(input.len());
@@ -355,6 +377,24 @@ fn await_state(s: &Session, expected: u8) {
 }
 
 #[test]
+fn unchanged_invalid_files_still_retry_after_the_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let models = dir.path().to_owned();
+    let voice = models.join("absent.wav");
+    let mut s = Session::new(3);
+    let q = s.q.clone();
+    s.worker = Some(thread::spawn(move || {
+        worker::run(&q, 3, Some(models), Some(voice))
+    }));
+    await_state(&s, MISSING);
+    assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
+    await_state(&s, RELOAD);
+    assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
+    await_state(&s, MISSING);
+    assert!(!s.q.input.pop(&mut [0.0]));
+}
+
+#[test]
 #[ignore = "verified models in VOXLOCK_MODEL_DIR"]
 fn failed_registration_and_replacement_stay_muted() {
     use voice_check::wav::save_new;
@@ -370,22 +410,32 @@ fn failed_registration_and_replacement_stay_muted() {
     await_state(&s, MISSING);
     assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
     save_new(&voice, &vec![0.2; 48000]).unwrap();
-    s.restart(MISSING);
+    await_state(&s, RELOAD);
+    assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
     await_state(&s, READY);
     assert!(s.q.output.push(&[0.9; 256]));
     s.waiting = 0;
     std::fs::write(&voice, b"corrupt").unwrap();
-    await_state(&s, CHANGED);
+    await_state(&s, RELOAD);
     assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
     await_state(&s, BAD_WAV);
     for (length, amplitude) in [(32000, 0.2), (48000, 0.0)] {
         std::fs::remove_file(&voice).unwrap();
         save_new(&voice, &vec![amplitude; length]).unwrap();
-        s.restart(BAD_WAV);
+        await_state(&s, RELOAD);
+        assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
         await_state(&s, BAD_WAV);
         assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
         assert!(!s.q.output.pop(&mut [0.0]));
     }
+    // A repaired WAV must restart the stream without a manual reset.
+    std::fs::remove_file(&voice).unwrap();
+    save_new(&voice, &vec![0.2; 48000]).unwrap();
+    await_state(&s, RELOAD);
+    assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
+    await_state(&s, READY);
+    assert_eq!(s.waiting, s.delay);
+    assert!(!s.q.output.pop(&mut [0.0]));
 }
 
 #[test]

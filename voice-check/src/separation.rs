@@ -12,7 +12,8 @@ use tempfile::NamedTempFile;
 
 use crate::wav::Reference;
 
-const HOP: usize = 128;
+/// Input samples per VoxLock hop at 16 kHz.
+pub const HOP: usize = 128;
 
 // sherpa-onnx-voxlock-int8.tar.bz2, verified 2026-12-17.
 const ENROLL: &str = "5d06048c156bb8cd422d29848e6d38fb26a7b39f6f7fd92eccf2a6ed1ce003c6";
