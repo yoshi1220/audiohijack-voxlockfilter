@@ -1,0 +1,28 @@
+# Adapted from the cargo-truce v7.0.2 scaffold. See THIRD-PARTY.txt.
+[package]
+name = "voice-filter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["clap", "vst3"]
+au = ["dep:truce-au"]
+clap = ["dep:truce-clap"]
+vst3 = ["dep:truce-vst3"]
+shell = ["truce/shell"]
+rt-paranoid = ["truce/rt-paranoid"]
+
+[dependencies]
+truce = { git = "https://github.com/truce-audio/truce", tag = "v7.0.2" }
+truce-gui-types = { git = "https://github.com/truce-audio/truce", tag = "v7.0.2" }
+truce-gui = { git = "https://github.com/truce-audio/truce", tag = "v7.0.2" }
+truce-au = { git = "https://github.com/truce-audio/truce", tag = "v7.0.2", optional = true }
+truce-clap = { git = "https://github.com/truce-audio/truce", tag = "v7.0.2", optional = true }
+truce-vst3 = { git = "https://github.com/truce-audio/truce", tag = "v7.0.2", optional = true }
+
+[profile.shell]
+inherits = "release"

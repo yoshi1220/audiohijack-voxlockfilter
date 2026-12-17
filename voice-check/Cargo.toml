@@ -1,0 +1,13 @@
+[package]
+name = "voice-check"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hound = "3.5"
+sha2 = "0.11"
+sherpa-onnx-sys = "=2.0.4"
+tempfile = "3"

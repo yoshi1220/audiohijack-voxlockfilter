@@ -1,0 +1,14 @@
+# Local recording test only. Reserve a separate identity for the meeting AU.
+[vendor]
+name = "Voice Filter Lab"
+id = "local.voxlock.voicefilter"
+au_manufacturer = "VxLt"
+
+[[plugin]]
+name = "Voice Filter Gain Test"
+bundle_id = "gain-test"
+crate = "voice-filter"
+category = "effect"
+fourcc = "VfG1"
+au_tag = "Effects"
+vst3_subcategory = "Tools"
