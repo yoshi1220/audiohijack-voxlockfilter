@@ -17,18 +17,21 @@ Apple Silicon 搭載の Mac、Xcode Command Line Tools、Rust 1.95 以上と Car
 | [macOS arm64 静的ライブラリ](https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-osx-arm64-static-lib.tar.bz2) | `9ad41dac6b0dec78a6750a494eb596c9eadce91e0f232bfe1b361b1ced7cd25e` |
 | [VoxLock INT8 モデル](https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/sherpa-onnx-voxlock-int8.tar.bz2) | `bcb947f9e8676d3e963f6048b0088505c84f0843bfdc88cb26dde3264d81570b` |
 
-録音とモデルは Git 管理外のローカルフォルダに保管し、その絶対パスをシェル変数 `VOICE_DATA` に設定します。モデルのアーカイブをそこで展開し、本人だけの登録音声 `my_voice.wav`（3秒以上）と分離したい録音 `test_mix.wav` を用意してください。どちらも 16 kHz、モノラル、16 bit PCM WAV を使います。録音には話者の同意を得てください。
+モデルのアーカイブを Git 管理外で展開し、展開先の親フォルダの絶対パスをシェル変数 `VOICE_DATA` に設定します。
+
+`~/Music/Audio Hijack/` に本人だけの登録音声 `my_voice.wav`（3秒以上）と分離したい録音 `test_mix.wav` を用意してください。どちらもモノラルの 16 bit PCM WAV を使います。登録は 16 kHz または 48 kHz、分離する録音と出力は 16 kHz です。録音には話者の同意を得てください。
 
 ```bash
 cargo run --quiet --release --locked --manifest-path voice-check/Cargo.toml -- \
   --enroll-model "${VOICE_DATA:?}/sherpa-onnx-voxlock-int8/enroll.onnx" \
-  --chunk-model "$VOICE_DATA/sherpa-onnx-voxlock-int8/chunk_int8.onnx" \
-  --voice-sample "$VOICE_DATA/my_voice.wav" \
-  --input "$VOICE_DATA/test_mix.wav" \
-  --output "$VOICE_DATA/result.wav"
+  --chunk-model "$VOICE_DATA/sherpa-onnx-voxlock-int8/chunk_int8.onnx"
 ```
 
-出力には未使用のファイル名を指定します。分離結果に別の話者の声が残ることがあります。本人認証や機密保持には使えません。
+同じフォルダに `result.wav` を新規作成します。既存ファイルは上書きしません。再試行時は `--output "$HOME/Music/Audio Hijack/result-2.wav"` などを追加してください。
+
+`--audio-dir` で既定のフォルダを変更できます。`--voice-sample`、`--input`、`--output` に直接指定したパスが優先され、相対パスはコマンドの実行場所を基準にします。録音と結果は Git やクラウド同期の対象に含めないでください。
+
+分離結果に別の話者の声が残ることがあります。本人認証や機密保持には使えません。
 
 ## 録音試験用 AUv2 をビルドする
 

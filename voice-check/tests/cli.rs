@@ -28,21 +28,27 @@ fn fixture() -> TempDir {
     dir
 }
 
-fn cli(dir: &Path, models: &Path, output: &str) -> Command {
+fn defaults(dir: &Path, models: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_voice-check"));
     cmd.current_dir(dir)
+        .env("HOME", dir)
         .arg("--enroll-model")
         .arg(models.join("enroll.onnx"))
         .arg("--chunk-model")
-        .arg(models.join("chunk_int8.onnx"))
-        .args([
-            "--voice-sample",
-            "reference.wav",
-            "--input",
-            "input.wav",
-            "--output",
-            output,
-        ]);
+        .arg(models.join("chunk_int8.onnx"));
+    cmd
+}
+
+fn cli(dir: &Path, models: &Path, output: &str) -> Command {
+    let mut cmd = defaults(dir, models);
+    cmd.args([
+        "--voice-sample",
+        "reference.wav",
+        "--input",
+        "input.wav",
+        "--output",
+        output,
+    ]);
     cmd
 }
 
@@ -72,14 +78,69 @@ fn requires_arguments() {
         .output()
         .unwrap();
     assert_eq!(result.status.code(), Some(2));
-    for name in [
-        "--voice-sample",
-        "--enroll-model",
-        "--chunk-model",
-        "--input",
-        "--output",
-    ] {
+    for name in ["--enroll-model", "--chunk-model"] {
         assert!(String::from_utf8_lossy(&result.stderr).contains(name));
+    }
+}
+
+#[test]
+fn resolves_defaults_without_creating_directories_or_overwriting() {
+    let dir = fixture();
+    let home = dir.path();
+    let audio = home.join("Music/Audio Hijack");
+    let check = |expected: &str| {
+        let result = defaults(home, home).output().unwrap();
+        assert_eq!(result.status.code(), Some(1));
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(error.contains(expected), "{error}");
+        assert!(!error.contains(home.to_str().unwrap()));
+    };
+    check("invalid --voice-sample");
+    assert!(!audio.exists());
+    fs::create_dir_all(&audio).unwrap();
+    fs::copy(home.join("reference.wav"), audio.join("my_voice.wav")).unwrap();
+    check("invalid --input");
+    fs::copy(home.join("input.wav"), audio.join("test_mix.wav")).unwrap();
+    check("model file missing");
+    fs::write(audio.join("result.wav"), b"existing").unwrap();
+    check("already exists");
+    assert_eq!(fs::read(audio.join("result.wav")).unwrap(), b"existing");
+}
+
+#[test]
+fn explicit_paths_take_precedence_over_audio_dir() {
+    let dir = fixture();
+    let home = dir.path();
+    let result = cli(home, home, "new.wav")
+        .args(["--audio-dir", "absent"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("model file missing"));
+}
+
+#[test]
+#[ignore = "requires the verified VoxLock INT8 model pair in VOXLOCK_MODEL_DIR"]
+fn real_models_use_audio_hijack_or_custom_directory() {
+    let dir = fixture();
+    let home = dir.path();
+    let models = fs::canonicalize(std::env::var_os("VOXLOCK_MODEL_DIR").unwrap()).unwrap();
+    for subdir in ["Music/Audio Hijack", "local"] {
+        let audio = home.join(subdir);
+        fs::create_dir_all(&audio).unwrap();
+        fs::copy(home.join("reference.wav"), audio.join("my_voice.wav")).unwrap();
+        fs::copy(home.join("input.wav"), audio.join("test_mix.wav")).unwrap();
+        let mut cmd = defaults(home, &models);
+        if subdir == "local" {
+            cmd.args(["--audio-dir", subdir]);
+        }
+        assert!(cmd.output().unwrap().status.success());
+        assert_eq!(
+            hound::WavReader::open(audio.join("result.wav"))
+                .unwrap()
+                .duration(),
+            16001
+        );
     }
 }
 

@@ -14,10 +14,23 @@ const SPEC: WavSpec = WavSpec {
     sample_format: SampleFormat::Int,
 };
 
-fn open(path: &Path) -> Result<WavReader<BufReader<File>>> {
+fn open(path: &Path, reference: bool) -> Result<WavReader<BufReader<File>>> {
     ensure!(path.is_file(), "expected a WAV file");
     let reader = WavReader::open(path)?;
-    ensure!(reader.spec() == SPEC, "expected 16 kHz mono PCM16 WAV");
+    let spec = reader.spec();
+    if reference {
+        ensure!(
+            spec == SPEC
+                || spec
+                    == WavSpec {
+                        sample_rate: 48_000,
+                        ..SPEC
+                    },
+            "expected 16 or 48 kHz mono PCM16 reference WAV"
+        );
+    } else {
+        ensure!(spec == SPEC, "expected 16 kHz mono PCM16 WAV");
+    }
     Ok(reader)
 }
 
@@ -34,20 +47,56 @@ fn normalize(value: i16) -> f32 {
     f32::from(value) / 32768.0
 }
 
+// Center a windowed low-pass filter at each retained sample so the
+// offline excerpt needs no group-delay compensation. Extend its endpoints.
+fn downsample_48k(samples: &[f32]) -> Vec<f32> {
+    use std::f64::consts::PI;
+    const HALF: usize = 72;
+    const CUTOFF: f64 = 7_000.0 / 48_000.0;
+    let mut taps = [0.0; 2 * HALF + 1];
+    for (i, tap) in taps.iter_mut().enumerate() {
+        let x = i as f64 - HALF as f64;
+        let angle = PI * x / HALF as f64;
+        let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos();
+        *tap = if x == 0.0 {
+            2.0 * CUTOFF
+        } else {
+            window * (2.0 * PI * CUTOFF * x).sin() / (PI * x)
+        };
+    }
+    let sum = taps.iter().sum::<f64>();
+    let mut padded = vec![samples[0]; HALF];
+    padded.extend_from_slice(samples);
+    padded.resize(padded.len() + HALF, samples[samples.len() - 1]);
+    padded
+        .windows(taps.len())
+        .step_by(3)
+        .map(|frame| {
+            let value = frame
+                .iter()
+                .zip(&taps)
+                .map(|(&x, h)| f64::from(x) * h)
+                .sum::<f64>();
+            (value / sum) as f32
+        })
+        .collect()
+}
+
 pub fn prepare_reference(path: &Path, window_ms: Option<(u32, u32)>) -> Result<Reference> {
-    let mut reader = open(path)?;
+    let mut reader = open(path, true)?;
+    let rate = reader.spec().sample_rate;
     let (start, length) = match window_ms {
         Some((offset, duration)) => {
             let samples = |ms: u32| {
-                ms.checked_mul(RATE / 1000)
+                ms.checked_mul(rate / 1000)
                     .context("reference interval overflow")
             };
             (samples(offset)?, samples(duration)?)
         }
-        None => (0, reader.duration().min(30 * RATE)),
+        None => (0, reader.duration().min(30 * rate)),
     };
-    ensure!(length >= 3 * RATE, "at least 3 seconds required");
-    ensure!(length <= 30 * RATE, "reference interval exceeds 30 seconds");
+    ensure!(length >= 3 * rate, "at least 3 seconds required");
+    ensure!(length <= 30 * rate, "reference interval exceeds 30 seconds");
     let end = start
         .checked_add(length)
         .context("reference interval overflow")?;
@@ -58,7 +107,7 @@ pub fn prepare_reference(path: &Path, window_ms: Option<(u32, u32)>) -> Result<R
 
     // VoxLock ranks complete 10 ms frames. A nonzero trailing fraction
     // cannot make an otherwise silent enrollment usable.
-    let frame = RATE / 100;
+    let frame = rate / 100;
     let usable_end = end - length % frame;
     let mut samples = Vec::with_capacity(length as usize);
     // Decode the suffix too, so a truncated file never passes validation.
@@ -68,6 +117,17 @@ pub fn prepare_reference(path: &Path, window_ms: Option<(u32, u32)>) -> Result<R
             samples.push(normalize(value));
         }
     }
+    if rate == 48_000 {
+        samples = downsample_48k(&samples);
+    }
+    ensure!(
+        samples.len() >= 3 * RATE as usize,
+        "at least 3 seconds required"
+    );
+    ensure!(
+        samples.iter().all(|x| (-1.0..=1.0).contains(x)),
+        "invalid reference after conversion"
+    );
     ensure!(
         samples.iter().any(|&x| x != 0.0),
         "silent reference in enrollment window"
@@ -76,7 +136,7 @@ pub fn prepare_reference(path: &Path, window_ms: Option<(u32, u32)>) -> Result<R
 }
 
 pub fn read_input(path: &Path) -> Result<Vec<f32>> {
-    let mut reader = open(path)?;
+    let mut reader = open(path, false)?;
     // VoxLock flushes the original signal if it never fills its 256-sample pad.
     ensure!(reader.duration() > 256, "recording too short for VoxLock");
     let mut samples = Vec::new();
@@ -173,13 +233,59 @@ mod tests {
     }
 
     #[test]
+    fn filters_above_nyquist_before_decimation() {
+        let amplitude = |hz: f32| {
+            let input: Vec<_> = (0..4800)
+                .map(|n| 0.5 * (std::f32::consts::TAU * hz * n as f32 / 48000.0).sin())
+                .collect();
+            let out = downsample_48k(&input);
+            assert_eq!(out.len(), 1600);
+            out[32..1568].iter().map(|x| x.abs()).fold(0_f32, f32::max)
+        };
+        assert!((amplitude(1000.0) - 0.5).abs() < 0.001);
+        assert!(amplitude(12000.0) < 0.001);
+    }
+
+    #[test]
+    fn validates_48k_excerpt_before_and_after_conversion() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("reference.wav");
+        let write = |n: usize, value: i16| -> Result<()> {
+            let mut writer = WavWriter::create(
+                &path,
+                WavSpec {
+                    sample_rate: 48_000,
+                    ..SPEC
+                },
+            )?;
+            for i in 0..n {
+                writer.write_sample(if i < 48 { 0 } else { value })?;
+            }
+            writer.finalize()?;
+            Ok(())
+        };
+        write(143_999, 100)?;
+        assert!(prepare_reference(&path, None).is_err());
+        write(144_048, 0)?;
+        assert!(prepare_reference(&path, None).is_err());
+        write(144_048, 100)?;
+        assert!(read_input(&path).is_err());
+        let reference = prepare_reference(&path, Some((1, 3000)))?;
+        assert_eq!(reference.samples().len(), 48_000);
+        assert!(reference.samples().iter().all(|&x| x == normalize(100)));
+        write(144_048, i16::MAX)?;
+        assert!(prepare_reference(&path, None).is_err()); // ringing at the step
+        Ok(())
+    }
+
+    #[test]
     fn save_is_exclusive_even_after_preflight() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("out.wav");
         check_destination(&path)?;
         save_new(&path, &[-1.0, 0.0, 1.0])?;
         assert!(save_new(&path, &[0.0]).is_err());
-        let decoded = open(&path)?
+        let decoded = open(&path, false)?
             .samples::<i16>()
             .collect::<Result<Vec<_>, _>>()?;
         assert_eq!(decoded, [i16::MIN, 0, i16::MAX]);
