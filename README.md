@@ -4,6 +4,8 @@ Audio Hijack 4 で、登録した話者の声を抽出する Apple Silicon 向�
 
 **v0.0.1 は録音評価用のソース版です。** まず録音専用セッションで確認してください。背景の声が残る場合や、負荷が高いと本人の声も途切れる場合があります。AU のバイパスや会議アプリの入力変更は防げません。本人認証や機密保持には使えません。
 
+**初めて使う方へ**　[自作 AU の登録と Audio Hijack への組み込み手順](docs/audio-hijack.md)で、Finder での配置、声の登録、配線、録音の確認方法を説明しています。
+
 ## ビルド環境
 
 Apple Silicon 搭載の Mac、Xcode Command Line Tools、Rust 1.95 以上と Cargo を使います。動作確認に使った Rust は 1.100.1 です。以下はこのリポジトリのルートから実行します。
@@ -18,10 +20,10 @@ cargo install --git https://github.com/truce-audio/truce --rev 6b1b49fa9f98d48f3
 ```
 
 1. ビルド時にネイティブライブラリ、モデル、ライセンスを取得します。スクリプトは SHA-256 を検査し、モデル2個をバンドルに追加してから署名とリンク先を確認します。ビルドに本人の録音は不要です。
-2. 最後に表示された `voice-filter/target/local.*/Voice Filter.component` を Finder で `~/Library/Audio/Plug-Ins/Components/` にコピーします。`target/bundles/` にある中間生成物にはモデルが入っていません。
+2. Audio Hijack を終了し、最後に表示された `voice-filter/target/local.*/Voice Filter.component` を Finder で `~/Library/Audio/Plug-Ins/Components/` にコピーします。`target/bundles/` にある中間生成物にはモデルが入っていません。
 3. 本人だけが話した3〜30秒の録音を `~/Music/Audio Hijack/my_voice.wav` に置きます。モノラルの 16 bit PCM WAV で、16 kHz と 48 kHz に対応します。マイクの機種や入力ビット深度に合わせて録り直す必要はありません。
 4. ターミナルで `auval -v aufx Vf01 VxLt` を実行します。Audio Hijack を再起動し、セッションのサンプルレートを **48 kHz** に設定します。AU は 16 kHz でも動作する設計で、44.1 kHz などの未対応レートでは無音になります。
-5. 録音専用セッションで `Input Device → Voice Filter → Recorder` の順につなぎます。Audio Unit Effects の **Voice Filter** を選びます。以前の **Voice Filter Gain Test** は原音を通す別の AU です。
+5. 録音専用セッションで `Input Device → Voice Filter → Recorder` の順につなぎます。Audio Unit Effects の **Voice Filter** を **On** にして、Recorder への直通線がないことを確認します。Off にすると原音が通ります。以前の **Voice Filter Gain Test** も原音を通す別の AU です。
 
 ### 操作と遅延
 
@@ -76,12 +78,13 @@ VOXLOCK_MODEL_DIR="${VOICE_DATA:?}/sherpa-onnx-voxlock-int8" \
   cargo test --release --locked --manifest-path voice-check/Cargo.toml -- --ignored
 ```
 
-AU の実時間試験はリリースビルドで実行します。試験用の録音は読み取り専用で扱い、結果の音声ファイルは作成しません。
+AU の実時間試験はリリースビルドで実行します。試験用の録音は読み取り専用で扱い、結果の音声ファイルは作成しません。`BATCH_INDEX` を 0、10、20 に変えて順に実行すると、それぞれ 80、160、240 ms を試せます。
 
 ```bash
 VOXLOCK_MODEL_DIR="${VOICE_DATA:?}/sherpa-onnx-voxlock-int8" \
 REFERENCE_WAV="$HOME/Music/Audio Hijack/my_voice.wav" \
 MIX_WAV="$HOME/Music/Audio Hijack/test_mix.wav" \
+BATCH_INDEX=10 \
 cargo test --release --locked --manifest-path voice-filter/Cargo.toml \
   --no-default-features --features au,rt-paranoid -- --ignored --test-threads=1
 ```

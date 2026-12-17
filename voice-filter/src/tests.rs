@@ -23,6 +23,60 @@ fn mute_blocks_pre_enrollment_and_stale_output() {
 }
 
 #[test]
+fn stalled_worker_and_full_input_discard_queued_audio() {
+    for index in [0, 10, 20] {
+        for stall in [true, false] {
+            let mut s = Session::new(3);
+            s.set_batch(index);
+            s.q.state.store(READY, Release);
+            s.waiting = 0;
+            s.channels = 2;
+            assert!(s.q.output.push(&[0.9; 256]));
+            if stall {
+                s.last_progress = Instant::now() - Duration::from_secs(1);
+            } else {
+                while s.q.input.push(&[0.1; 256]) {}
+            }
+            s.last = Some(Instant::now());
+            let (status, out) = render(&mut s, &[0.5; 256]);
+            assert!(matches!(status, Status::Audio));
+            assert_eq!(out, [0.0; 256]);
+            assert_eq!(s.q.state.load(Acquire), RESET);
+            assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn unreadable_reference_mutes_both_channels() {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let dir = tempfile::tempdir().unwrap();
+    let voice = dir.path().join("voice.wav");
+    voice_check::wav::save_new(&voice, &vec![0.2; 48000]).unwrap();
+    // The worker checks for both files before opening the reference.
+    for model in ["enroll.onnx", "chunk_int8.onnx"] {
+        fs::write(dir.path().join(model), []).unwrap();
+    }
+    fs::set_permissions(&voice, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        fs::File::open(&voice).unwrap_err().kind(),
+        std::io::ErrorKind::PermissionDenied
+    );
+    let mut s = Session::new(3);
+    let q = s.q.clone();
+    let models = dir.path().to_owned();
+    s.worker = Some(thread::spawn(move || {
+        worker::run(&q, 3, Some(models), Some(voice))
+    }));
+    await_state(&s, BAD_WAV);
+    let (status, out) = render(&mut s, &[0.5; 256]);
+    assert!(matches!(status, Status::Invalid));
+    assert_eq!(out, [0.0; 256]);
+    assert!(!s.q.input.pop(&mut [0.0]));
+}
+
+#[test]
 fn timing_and_faults() {
     let mut s = Session::new(3);
     s.q.state.store(READY, Release);
@@ -86,6 +140,8 @@ fn paced_stream() {
     s.set_batch(index);
     let q = s.q.clone();
     s.worker = Some(thread::spawn(move || {
+        #[cfg(target_os = "macos")]
+        ffi::prioritize_inference();
         worker::run(&q, 3, Some(dir), Some(voice))
     }));
     let started = Instant::now();
@@ -101,6 +157,9 @@ fn paced_stream() {
     for n in [256, 255, 257, 512, 128, 128].into_iter().cycle() {
         let end = input.len().min(pos + n);
         let (status, out) = render(&mut s, &input[pos..end]);
+        if !matches!(status, Status::Active) {
+            assert!(out.iter().all(|&v| v == 0.0));
+        }
         assert!(
             matches!(status, Status::Preparing | Status::Active),
             "interrupted at {pos}, state {}, heartbeat {}",
