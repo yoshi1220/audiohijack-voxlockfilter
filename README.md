@@ -1,12 +1,41 @@
 # Audio Hijack VoxLock Filter
 
-Audio Hijack 4 で登録した話者の声を抽出するための試作です。現在は録音ファイルの分離と、AUv2 のゲイン調整を個別に試せます。
+Audio Hijack 4 で、登録した話者の声を抽出する Apple Silicon 向け AUv2 エフェクトです。推論は Mac 内で行います。マイクを自動で登録する機能や、異常時に原音へ切り替える機能はありません。
 
-**試験用 AU の「Voice Filter Gain Test」は原音を通します。** 音声分離機能はまだ AU に組み込まれていません。録音専用のセッションで使い、会議や BlackHole には接続しないでください。
+**v0.0.1 は録音評価用のソース版です。** まず録音専用セッションで確認してください。背景の声が残る場合や、負荷が高いと本人の声も途切れる場合があります。AU のバイパスや会議アプリの入力変更は防げません。本人認証や機密保持には使えません。
 
 ## ビルド環境
 
 Apple Silicon 搭載の Mac、Xcode Command Line Tools、Rust 1.95 以上と Cargo を使います。動作確認に使った Rust は 1.100.1 です。以下はこのリポジトリのルートから実行します。
+
+## AU を作成して使う
+
+この版は Mac 上でビルドし、ローカル用にアドホック署名します。Developer ID 署名・公証済みの配布バイナリは含みません。
+
+```bash
+cargo install --git https://github.com/truce-audio/truce --rev 6b1b49fa9f98d48f3cbb5f622cea869a69e9eae3 --locked cargo-truce
+./build-au.sh
+```
+
+1. ビルド時にネイティブライブラリ、モデル、ライセンスを取得します。スクリプトは SHA-256 を検査し、モデル2個をバンドルに追加してから署名とリンク先を確認します。ビルドに本人の録音は不要です。
+2. 最後に表示された `voice-filter/target/local.*/Voice Filter.component` を Finder で `~/Library/Audio/Plug-Ins/Components/` にコピーします。`target/bundles/` にある中間生成物にはモデルが入っていません。
+3. 本人だけが話した3〜30秒の録音を `~/Music/Audio Hijack/my_voice.wav` に置きます。モノラルの 16 bit PCM WAV で、16 kHz と 48 kHz に対応します。マイクの機種や入力ビット深度に合わせて録り直す必要はありません。
+4. ターミナルで `auval -v aufx Vf01 VxLt` を実行します。Audio Hijack を再起動し、セッションのサンプルレートを **48 kHz** に設定します。AU は 16 kHz でも動作する設計で、44.1 kHz などの未対応レートでは無音になります。
+5. 録音専用セッションで `Input Device → Voice Filter → Recorder` の順につなぎます。Audio Unit Effects の **Voice Filter** を選びます。以前の **Voice Filter Gain Test** は原音を通す別の AU です。
+
+### 操作と遅延
+
+**Batch** は一度に推論する長さです。80〜240 ms の範囲で8 ms 刻みに選択できます。既定は160 ms です。短くすると処理回数が増え、長くすると再生が遅くなります。変更時は未再生の音を破棄し、登録とバッファの準備が終わるまで無音になります。
+
+| Batch | 48 kHz で AU がホストへ申告する遅延 |
+| ---: | ---: |
+| 80 ms | 241.5 ms |
+| 160 ms | 401.5 ms |
+| 240 ms | 561.5 ms |
+
+申告値には入出力機器や会議アプリの遅延を含みません。起動時には別途モデルの読み込み時間がかかります。
+
+**Status** は処理中に更新されます。`Not enrolled` は登録ファイルが見つからない状態、`Preparing` は準備中、`Separating` は分離中です。`Muted` の場合は、表示された原因に応じて WAV の形式、モデルの同梱、サンプルレート、処理負荷を確認してください。ホスト側で表示値を選択しても分離の可否は変わりません。
 
 ## 録音から話者の声を抽出する
 
@@ -33,23 +62,6 @@ cargo run --quiet --release --locked --manifest-path voice-check/Cargo.toml -- \
 
 分離結果に別の話者の声が残ることがあります。本人認証や機密保持には使えません。
 
-## 録音試験用 AUv2 をビルドする
-
-Truce CLI 7.0.2 を使います。下記の手順で `voice-filter/target/bundles/Voice Filter Gain Test.component` が生成されます。Mac へのインストールは行いません。
-
-```bash
-cargo install --git https://github.com/truce-audio/truce --tag v7.0.2 --locked cargo-truce
-(
-  set -eu
-  cd voice-filter
-  export CLANG_MODULE_CACHE_PATH="$PWD/target/clang-cache"
-  export RUSTFLAGS="--remap-path-prefix=$HOME=/local"
-  export CFLAGS="-ffile-prefix-map=$HOME=/local"
-  cargo truce build --au2
-  codesign --verify --strict "target/bundles/Voice Filter Gain Test.component"
-)
-```
-
 ## テスト
 
 ```bash
@@ -62,6 +74,16 @@ cargo test --locked --manifest-path voice-filter/Cargo.toml --no-default-feature
 ```bash
 VOXLOCK_MODEL_DIR="${VOICE_DATA:?}/sherpa-onnx-voxlock-int8" \
   cargo test --release --locked --manifest-path voice-check/Cargo.toml -- --ignored
+```
+
+AU の実時間試験はリリースビルドで実行します。試験用の録音は読み取り専用で扱い、結果の音声ファイルは作成しません。
+
+```bash
+VOXLOCK_MODEL_DIR="${VOICE_DATA:?}/sherpa-onnx-voxlock-int8" \
+REFERENCE_WAV="$HOME/Music/Audio Hijack/my_voice.wav" \
+MIX_WAV="$HOME/Music/Audio Hijack/test_mix.wav" \
+cargo test --release --locked --manifest-path voice-filter/Cargo.toml \
+  --no-default-features --features au,rt-paranoid -- --ignored --test-threads=1
 ```
 
 ## ライセンス

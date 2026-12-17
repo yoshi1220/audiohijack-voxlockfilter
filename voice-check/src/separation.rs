@@ -1,4 +1,5 @@
 mod ffi;
+pub use ffi::Registered;
 
 use std::fmt::Write as _;
 use std::fs::File;

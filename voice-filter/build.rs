@@ -4,6 +4,6 @@ fn main() {
     {
         // ld otherwise embeds the absolute build directory as LC_ID_DYLIB.
         // Set the ID before Truce signs the bundle.
-        println!("cargo::rustc-cdylib-link-arg=-Wl,-install_name,@rpath/VoiceFilterGainTest");
+        println!("cargo::rustc-cdylib-link-arg=-Wl,-install_name,@rpath/VoiceFilter");
     }
 }

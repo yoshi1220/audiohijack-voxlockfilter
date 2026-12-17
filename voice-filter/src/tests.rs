@@ -1,0 +1,205 @@
+use super::*;
+fn render(s: &mut Session, x: &[f32]) -> (Status, Vec<f32>) {
+    let mut left = vec![9.0; x.len()];
+    let mut right = left.clone();
+    let status = s.process(&mut AudioBuffer::from_slices_checked(
+        &[x, x],
+        &mut [&mut left, &mut right],
+        x.len(),
+    ));
+    assert!(left == right);
+    (status, left)
+}
+
+#[test]
+fn mute_blocks_pre_enrollment_and_stale_output() {
+    let mut s = Session::new(3);
+    for code in [RESET, MISSING, BAD_WAV, MODEL, ENGINE, CHANGED, STOP] {
+        s.q.state.store(code, Release);
+        assert!(s.q.output.push(&[0.9; 256]));
+        assert!(render(&mut s, &[0.5; 256]).1.iter().all(|&x| x == 0.0));
+        assert!(!s.q.input.pop(&mut [0.0]));
+    }
+}
+
+#[test]
+fn timing_and_faults() {
+    let mut s = Session::new(3);
+    s.q.state.store(READY, Release);
+    assert!(s.q.output.push(&[0.1; 5]));
+    for n in [8192, 8192, 2815] {
+        assert!(render(&mut s, &vec![0.8; n]).1.iter().all(|&v| v == 0.0));
+    }
+    assert_eq!(render(&mut s, &[0.8; 6]).1, [0., 0.1, 0.1, 0.1, 0.1, 0.1]);
+    assert_eq!(render(&mut s, &[0.8; 2]).1, [0.; 2]);
+    assert_eq!(s.q.state.load(Acquire), RESET);
+    for sample in [f32::NAN, f32::INFINITY] {
+        s.q.state.store(READY, Release);
+        assert_eq!(render(&mut s, &[sample]).1, [0.]);
+        assert_eq!(s.q.state.load(Acquire), RESET);
+    }
+    s.q.state.store(READY, Release);
+    s.last = Some(Instant::now() - Duration::from_secs(1));
+    assert_eq!(render(&mut s, &[0.5]).1, [0.]);
+    assert_eq!(s.q.state.load(Acquire), RESET);
+}
+
+#[cfg(all(feature = "au", feature = "rt-paranoid"))]
+#[test]
+fn rt_safe() {
+    // Truce's generic smoke test assumes nonzero output at startup.
+    let mut s = Session::new(3);
+    let x = [0.75; 256];
+    for state in [RESET, READY, READY] {
+        if s.q.state.load(Acquire) == READY {
+            s.waiting = 0;
+            assert!(s.q.output.push(&[0.25; 256]));
+        }
+        s.q.state.store(state, Release);
+        let mut out = [1.0; 256];
+        let mut outputs = [out.as_mut_slice()];
+        let inputs = [x.as_slice()];
+        let mut buffer = AudioBuffer::from_slices_checked(&inputs, &mut outputs, 256);
+        let (status, n) = truce::rt::audit(|| s.process(&mut buffer));
+        assert_eq!(n, 0);
+        assert_eq!(
+            out,
+            if matches!(status, Status::Active) {
+                [0.25; 256]
+            } else {
+                [0.; 256]
+            }
+        );
+    }
+}
+
+#[test]
+#[ignore = "verified models and test WAVs outside Git, run optimized"]
+fn paced_stream() {
+    use std::path::PathBuf;
+    let dir = PathBuf::from(std::env::var_os("VOXLOCK_MODEL_DIR").unwrap());
+    let voice = PathBuf::from(std::env::var_os("REFERENCE_WAV").unwrap());
+    let samples =
+        voice_check::wav::read_input(&PathBuf::from(std::env::var_os("MIX_WAV").unwrap())).unwrap();
+    let mut s = Session::new(3);
+    let index = std::env::var("BATCH_INDEX").map_or(10, |v| v.parse().unwrap());
+    s.set_batch(index);
+    let q = s.q.clone();
+    s.worker = Some(thread::spawn(move || {
+        worker::run(&q, 3, Some(dir), Some(voice))
+    }));
+    let started = Instant::now();
+    while s.q.state.load(Acquire) == RESET && started.elapsed().as_secs() < 10 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.q.state.load(Acquire), READY);
+    let mut input: Vec<f32> = samples.iter().flat_map(|v| [*v; 3]).collect();
+    input.resize(input.len() + s.delay, 0.0);
+    let mut result = Vec::with_capacity(input.len());
+    let start = Instant::now();
+    let mut pos = 0;
+    for n in [256, 255, 257, 512, 128, 128].into_iter().cycle() {
+        let end = input.len().min(pos + n);
+        let (status, out) = render(&mut s, &input[pos..end]);
+        assert!(
+            matches!(status, Status::Preparing | Status::Active),
+            "interrupted at {pos}, state {}, heartbeat {}",
+            s.q.state.load(Acquire),
+            s.q.heartbeat.load(Acquire)
+        );
+        result.extend(out);
+        pos = end;
+        if pos == input.len() {
+            break;
+        }
+        thread::sleep(
+            Duration::from_secs_f64(pos as f64 / 48000.0).saturating_sub(start.elapsed()),
+        );
+    }
+    assert!(result[..s.delay].iter().all(|&v| v == 0.0));
+    assert!(result.iter().any(|&v| v.abs() > 0.001));
+    let score = |lag: usize| {
+        result[lag..]
+            .iter()
+            .zip(&input)
+            .step_by(8)
+            .map(|(x, y)| f64::from(*x) * f64::from(*y))
+            .sum::<f64>()
+    };
+    let peak = (s.delay - 120..s.delay + 240)
+        .max_by(|&a, &b| score(a).total_cmp(&score(b)))
+        .unwrap();
+    println!("Estimated delay: {peak} frames");
+    assert!(peak.abs_diff(s.delay + 72) <= 3);
+}
+
+fn await_state(s: &Session, expected: u8) {
+    let start = Instant::now();
+    while s.q.state.load(Acquire) != expected {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "state {}",
+            s.q.state.load(Acquire)
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[ignore = "verified models in VOXLOCK_MODEL_DIR"]
+fn failed_registration_and_replacement_stay_muted() {
+    use voice_check::wav::save_new;
+    let models = std::path::PathBuf::from(std::env::var_os("VOXLOCK_MODEL_DIR").unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let voice = dir.path().join("voice.wav");
+    let target = voice.clone();
+    let mut s = Session::new(3);
+    let q = s.q.clone();
+    s.worker = Some(thread::spawn(move || {
+        worker::run(&q, 3, Some(models), Some(target))
+    }));
+    await_state(&s, MISSING);
+    assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
+    save_new(&voice, &vec![0.2; 48000]).unwrap();
+    s.restart(MISSING);
+    await_state(&s, READY);
+    assert!(s.q.output.push(&[0.9; 256]));
+    s.waiting = 0;
+    std::fs::write(&voice, b"corrupt").unwrap();
+    await_state(&s, CHANGED);
+    assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
+    await_state(&s, BAD_WAV);
+    for (length, amplitude) in [(32000, 0.2), (48000, 0.0)] {
+        std::fs::remove_file(&voice).unwrap();
+        save_new(&voice, &vec![amplitude; length]).unwrap();
+        s.restart(BAD_WAV);
+        await_state(&s, BAD_WAV);
+        assert_eq!(render(&mut s, &[0.5; 256]).1, [0.0; 256]);
+        assert!(!s.q.output.pop(&mut [0.0]));
+    }
+}
+
+#[test]
+fn batch_selection_restarts_only_when_changed() {
+    let params = VoiceFilterParams::default();
+    assert_eq!(params.batch.index(), 10);
+    let mut s = Session::new(3);
+    s.q.state.store(READY, Release);
+    s.waiting = 0;
+    s.set_batch(params.batch.index());
+    assert_eq!(s.waiting, 0);
+    assert_eq!(s.q.state.load(Acquire), READY);
+    for index in (0..=20).chain([u32::MAX]) {
+        s.q.state.store(READY, Release);
+        let before = s.q.hops.load(Acquire);
+        s.set_batch(index);
+        let hops = 10 + index.min(20) as usize;
+        assert_eq!(s.q.hops.load(Acquire), hops);
+        assert_eq!(s.delay, (2 * hops + 10) * 384);
+        if hops != before {
+            assert_eq!(s.q.state.load(Acquire), RESET);
+            assert_eq!(s.waiting, s.delay);
+            assert_eq!(render(&mut s, &[0.7; 256]).1, [0.; 256]);
+        }
+    }
+}

@@ -49,7 +49,7 @@ fn normalize(value: i16) -> f32 {
 
 // Center a windowed low-pass filter at each retained sample so the
 // offline excerpt needs no group-delay compensation. Extend its endpoints.
-fn downsample_48k(samples: &[f32]) -> Vec<f32> {
+pub fn lowpass_48k() -> [f64; 145] {
     use std::f64::consts::PI;
     const HALF: usize = 72;
     const CUTOFF: f64 = 7_000.0 / 48_000.0;
@@ -65,6 +65,12 @@ fn downsample_48k(samples: &[f32]) -> Vec<f32> {
         };
     }
     let sum = taps.iter().sum::<f64>();
+    taps.map(|x| x / sum)
+}
+
+fn downsample_48k(samples: &[f32]) -> Vec<f32> {
+    let taps = lowpass_48k();
+    const HALF: usize = 72;
     let mut padded = vec![samples[0]; HALF];
     padded.extend_from_slice(samples);
     padded.resize(padded.len() + HALF, samples[samples.len() - 1]);
@@ -77,7 +83,7 @@ fn downsample_48k(samples: &[f32]) -> Vec<f32> {
                 .zip(&taps)
                 .map(|(&x, h)| f64::from(x) * h)
                 .sum::<f64>();
-            (value / sum) as f32
+            value as f32
         })
         .collect()
 }

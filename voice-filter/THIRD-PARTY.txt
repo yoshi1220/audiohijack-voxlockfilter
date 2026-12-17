@@ -3,7 +3,7 @@ https://github.com/truce-audio/truce/tree/v7.0.2/crates/cargo-truce/templates/sc
 Commit 6b1b49fa9f98d48f3cbb5f622cea869a69e9eae3
 
 This project uses the MIT option of the Truce License for the scaffold.
-The generated files were adapted for a recording-only AU gain test.
+The generated files were adapted for a local voice isolation effect.
 Changes include AU dependencies and metadata, comments and tests.
 The following terms apply to Truce and its scaffold.
 
@@ -264,3 +264,15 @@ PLAIN-LANGUAGE SUMMARY (informative; the numbered terms below control)
   Apache-2.0 terms otherwise govern interpretation where this license
   references Apache-2.0 mechanics. The SPDX identifier for this license
   is `LicenseRef-TruceLicense-1.0`.
+
+Local builds of Voice Filter
+----------------------------
+sherpa-onnx 2.0.4 and VoxLock INT8: Apache License 2.0
+https://github.com/k2-fsa/sherpa-onnx/tree/v2.0.4
+https://github.com/arbazsiddiqui/voxlock
+ONNX Runtime 1.28.2: MIT
+https://github.com/microsoft/onnxruntime/tree/v1.28.2
+
+build-au.sh verifies these downloads and adds Apache-2.0.txt,
+ONNX-Runtime.txt and ThirdPartyNotices.txt to the local bundle.
+This is not a complete redistribution notice for the static bundle.

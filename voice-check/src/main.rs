@@ -1,6 +1,5 @@
 //! Offline recording test only. This is not the meeting audio path.
-mod separation;
-mod wav;
+use voice_check::{separation, wav};
 
 use std::path::PathBuf;
 use std::time::Instant;

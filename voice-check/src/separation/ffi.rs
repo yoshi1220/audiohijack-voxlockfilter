@@ -1,5 +1,5 @@
 //! The native handle stays on the calling thread. Only a successful explicit
-//! enrollment exposes a stream to the offline processing loop.
+//! enrollment exposes a stream to the processing loop.
 use std::ffi::CString;
 use std::path::Path;
 use std::ptr::NonNull;
@@ -82,7 +82,7 @@ impl Registered {
         handle.enroll(reference.samples())
     }
 
-    pub(super) fn run(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<()> {
+    pub fn run(&mut self, input: &[f32], output: &mut Vec<f32>) -> Result<()> {
         let count = i32::try_from(input.len())?;
         // SAFETY: the handle has exclusive access and input spans count floats.
         let audio = unsafe {
