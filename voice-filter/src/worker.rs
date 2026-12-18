@@ -1,5 +1,6 @@
 use crate::{
-    BAD_WAV, ENGINE, MISSING, MODEL, Queue, READY, RELOAD, RESET, STOP, stream_elapsed, stream_time,
+    BAD_WAV, ENGINE, MISSING, MODEL, OVERLOAD, Queue, READY, RELOAD, RESET, RESYNC, STOP,
+    input_budget, stream_elapsed, stream_time,
 };
 use std::{
     path::{Path, PathBuf},
@@ -11,8 +12,9 @@ use voice_check::{separation, wav};
 
 const BLOCK: usize = crate::MAX_HOPS * crate::HOP;
 const WORKER_TIMEOUT: Duration = Duration::from_millis(350);
+const CHECK_INTERVAL: Duration = Duration::from_millis(40);
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Stamp(u64, u64, i64, i64);
 fn stamp(path: &Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
@@ -80,7 +82,15 @@ struct Retry {
 
 impl Retry {
     fn next_delay(&mut self, failure: u8) -> Duration {
-        self.delay = if self.failure == Some(failure) {
+        self.delay = if failure == OVERLOAD {
+            // A single late batch should restart immediately. Limit repeated
+            // runs of the model when the machine cannot keep up.
+            if self.failure == Some(OVERLOAD) {
+                (self.delay * 2).clamp(Duration::from_millis(250), Duration::from_secs(2))
+            } else {
+                Duration::ZERO
+            }
+        } else if self.failure == Some(failure) {
             (self.delay * 2).min(Duration::from_secs(16))
         } else {
             Duration::from_secs(1)
@@ -100,7 +110,7 @@ impl Retry {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 // Wait for the callback to hand the queues back before retrying.
-                q.transition(failure, RELOAD);
+                q.transition(failure, if failure == OVERLOAD { RESYNC } else { RELOAD });
                 return;
             }
             thread::park_timeout(remaining.min(Duration::from_millis(100)));
@@ -126,7 +136,7 @@ pub fn run(q: &Queue, factor: usize, dir: Option<PathBuf>, file: Option<PathBuf>
             STOP => return,
             RESET => {}
             _ => {
-                thread::park_timeout(Duration::from_millis(5));
+                thread::park_timeout(Duration::from_millis(20));
                 continue;
             }
         }
@@ -135,13 +145,15 @@ pub fn run(q: &Queue, factor: usize, dir: Option<PathBuf>, file: Option<PathBuf>
         let files = Sources::snapshot([&file, &enroll, &chunk]);
         match files.open(previous.take()) {
             Ok(engine) => {
-                retry = Retry::default();
-                if let Some(engine) = stream(q, factor, &files, engine) {
+                if let Some(engine) = stream(q, factor, &files, engine, &mut retry) {
                     previous = Some(Loaded {
                         stamps: files.before,
                         engine,
                     });
-                    continue;
+                    if q.state.load(Acquire) == RESET {
+                        retry = Retry::default();
+                        continue;
+                    }
                 }
             }
             Err(error) => {
@@ -149,7 +161,7 @@ pub fn run(q: &Queue, factor: usize, dir: Option<PathBuf>, file: Option<PathBuf>
             }
         }
         let state = q.state.load(Acquire);
-        if matches!(state, MISSING | BAD_WAV | MODEL | ENGINE) {
+        if matches!(state, MISSING | BAD_WAV | MODEL | ENGINE | OVERLOAD) {
             retry.wait(q, state, &files);
         }
     }
@@ -209,57 +221,108 @@ impl InputBlock {
     }
 }
 
-// Only a callback-requested reset can reuse the verified models. A late
-// result or a failed inference disqualifies them even if a reset raced it.
+// Never skip the initial padding, the tail of speech or even a very quiet
+// nonzero sample. Freeze the recurrent state only once both sides are silent.
+#[derive(Default)]
+struct Silence {
+    samples: usize,
+}
+
+impl Silence {
+    fn skip(&mut self, mono: &[f32], previous: &[f32]) -> bool {
+        if mono.iter().any(|&x| x != 0.0) {
+            self.samples = 0;
+            return false;
+        }
+        let settled = self.samples >= wav::RATE as usize;
+        self.samples = self.samples.saturating_add(mono.len());
+        settled && previous.len() == mono.len() && previous.iter().all(|&x| x == 0.0)
+    }
+}
+
+// Sleep until the missing frames are expected, without needing a wakeup
+// syscall in the callback. Keep checking the files even if input stops.
+fn input_wait(missing: usize, factor: usize, since_check: Duration) -> Duration {
+    let micros = missing as u64 * 1_000_000 / (u64::from(wav::RATE) * factor as u64);
+    Duration::from_micros(micros)
+        .clamp(Duration::from_millis(2), Duration::from_millis(20))
+        .min(CHECK_INTERVAL.saturating_sub(since_check))
+}
+
+fn within_budget(q: &Queue, elapsed: Duration, limit: Duration) -> bool {
+    if elapsed > limit {
+        q.transition(READY, OVERLOAD);
+        return false;
+    }
+    q.state.load(Acquire) == READY
+}
+
+// A valid but late inference can reuse the verified model weights only
+// after re-enrollment. An actual inference error still drops the handle.
 fn stream(
     q: &Queue,
     factor: usize,
     files: &Sources<'_>,
     mut engine: separation::Registered,
+    retry: &mut Retry,
 ) -> Option<separation::Registered> {
     let mut input = InputBlock::new(factor);
     let mut output = Vec::with_capacity(BLOCK * 2);
     let mut host = Vec::with_capacity(BLOCK * 2 * factor);
     let mut prev = 0.0;
     let mut first = true;
+    let mut silence = Silence::default();
+    let mut processed = 0;
     if files.revoke_if_changed(q, RESET) || !q.transition(RESET, READY) {
         return None;
     }
     let _ready = ReadyGuard(q);
     // Read after publishing READY. A concurrent setting change revokes
     // READY before the callback consumes any old result.
-    let batch = q.hops.load(Acquire) * crate::HOP;
+    let hops = q.hops.load(Acquire);
+    let batch = hops * crate::HOP;
+    let budget = Duration::from_millis((input_budget(hops) / 16) as u64);
     let mut observed = stream_time();
     let mut checked = observed;
-    while q.state.load(Acquire) == READY {
+    loop {
         let now = stream_time();
-        if stream_elapsed(now, observed) > WORKER_TIMEOUT {
-            return None;
+        if !within_budget(q, stream_elapsed(now, observed), WORKER_TIMEOUT) {
+            break;
         }
         observed = now;
-        if stream_elapsed(now, checked) >= Duration::from_millis(40) {
+        if stream_elapsed(now, checked) >= CHECK_INTERVAL {
             if files.revoke_if_changed(q, READY) {
                 return None;
             }
             checked = now;
         }
         let n = if first { crate::HOP } else { batch };
-        let Some(mono) = input.read(&q.input, n) else {
-            thread::sleep(Duration::from_millis(2));
+        let queued = q.input.queued();
+        let missing = (n * factor).saturating_sub(queued);
+        if missing > 0 {
+            // An empty queue has no partial batch to finish.
+            let wait_for = if queued == 0 { batch * factor } else { missing };
+            thread::park_timeout(input_wait(wait_for, factor, stream_elapsed(now, checked)));
             continue;
-        };
-        output.clear();
-        if engine.run(mono, &mut output).is_err() || (first && !output.is_empty()) {
-            return None;
+        }
+        let mono = input.read(&q.input, n)?;
+        // A file check or scheduling pause may already have used the budget.
+        if !within_budget(q, stream_elapsed(stream_time(), observed), budget) {
+            break;
+        }
+        if !silence.skip(mono, &output) {
+            output.clear();
+            if engine.run(mono, &mut output).is_err() || (first && !output.is_empty()) {
+                return None;
+            }
         }
         first = false;
         // Discard a late result before publishing it or updating the heartbeat.
-        if files.revoke_if_changed(q, READY)
-            || stream_elapsed(stream_time(), observed) > WORKER_TIMEOUT
-        {
+        if files.revoke_if_changed(q, READY) {
             return None;
         }
-        if q.state.load(Acquire) != READY {
+        checked = stream_time();
+        if !within_budget(q, stream_elapsed(checked, observed), budget) {
             break;
         }
         host.clear();
@@ -273,12 +336,19 @@ fn stream(
             prev = x;
         }
         if !q.output.push(&host) {
-            return None;
+            q.transition(READY, OVERLOAD);
+            break;
         }
         q.heartbeat.fetch_add(1, Release);
+        if retry.failure.is_some() {
+            processed += output.len();
+            if processed >= 2 * wav::RATE as usize {
+                *retry = Retry::default();
+            }
+        }
     }
     // Never flush a live stream. Re-enrollment also discards its tail.
-    (q.state.load(Acquire) == RESET).then_some(engine)
+    matches!(q.state.load(Acquire), RESET | OVERLOAD).then_some(engine)
 }
 
 #[test]
@@ -314,6 +384,9 @@ fn reset_cannot_reuse_models_after_a_replacement() {
 #[test]
 fn repeated_failures_back_off_until_a_file_changes() {
     let mut retry = Retry::default();
+    for ms in [0, 250, 500, 1000, 2000, 2000] {
+        assert_eq!(retry.next_delay(OVERLOAD), Duration::from_millis(ms));
+    }
     for seconds in [1, 2, 4, 8, 16, 16] {
         assert_eq!(retry.next_delay(MODEL), Duration::from_secs(seconds));
     }
@@ -327,6 +400,50 @@ fn repeated_failures_back_off_until_a_file_changes() {
     retry.wait(&q, BAD_WAV, &files);
     assert_eq!(q.state.load(Acquire), RELOAD);
     assert_eq!(retry.next_delay(BAD_WAV), Duration::from_secs(1));
+}
+
+#[test]
+fn deadline_revokes_ready_without_overriding_a_reset_or_shutdown() {
+    let q = Queue::new();
+    let limit = Duration::from_millis(216);
+    q.state.store(READY, Release);
+    assert!(within_budget(&q, limit, limit));
+    assert!(!within_budget(&q, limit + Duration::from_nanos(1), limit));
+    assert_eq!(q.state.load(Acquire), OVERLOAD);
+    for state in [RESET, STOP, RELOAD, OVERLOAD, RESYNC] {
+        q.state.store(state, Release);
+        assert!(!within_budget(&q, Duration::ZERO, limit));
+        assert!(!within_budget(&q, Duration::MAX, limit));
+        assert_eq!(q.state.load(Acquire), state);
+    }
+}
+
+#[test]
+fn only_sustained_exact_silence_with_a_full_silent_output_skips_inference() {
+    let mut silence = Silence::default();
+    let zero = [0.0; 1600];
+    for _ in 0..10 {
+        assert!(!silence.skip(&zero, &zero));
+    }
+    assert!(!silence.skip(&zero, &zero[1..]));
+    let mut quiet = zero;
+    quiet[1599] = f32::MIN_POSITIVE;
+    assert!(!silence.skip(&zero, &quiet));
+    assert!(silence.skip(&zero, &zero));
+    assert!(silence.skip(&zero, &zero));
+    assert!(!silence.skip(&quiet, &zero));
+    assert!(!silence.skip(&zero, &zero));
+}
+
+#[test]
+fn input_wait_is_bounded_by_the_next_file_check() {
+    for factor in [1, 3] {
+        let wait = |n, ms| input_wait(n * factor, factor, Duration::from_millis(ms));
+        assert_eq!(wait(1, 0), Duration::from_millis(2));
+        assert_eq!(wait(160, 0), Duration::from_millis(10));
+        assert_eq!(wait(BLOCK, 0), Duration::from_millis(20));
+        assert_eq!(wait(BLOCK, 39), Duration::from_millis(1));
+    }
 }
 
 #[test]

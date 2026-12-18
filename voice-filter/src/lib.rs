@@ -27,6 +27,10 @@ const ENGINE: u8 = 5;
 // Only the audio thread may acknowledge it by transitioning to RESET.
 const RELOAD: u8 = 6;
 const STOP: u8 = 7;
+// Either endpoint may revoke READY. After the retry delay the worker asks
+// the callback to hand back both queues, preserving the overload reason.
+const OVERLOAD: u8 = 8;
+const RESYNC: u8 = 9;
 
 #[derive(ParamEnum)]
 pub enum Status {
@@ -60,6 +64,10 @@ pub enum Status {
     RawRate,
     #[name = "Raw: audio"]
     RawAudio,
+    #[name = "Muted: overload"]
+    Overload,
+    #[name = "Raw: overload"]
+    RawOverload,
 }
 
 // The native model consumes 128 samples (8 ms) at a time.
@@ -68,6 +76,14 @@ const MAX_HOPS: usize = 30;
 const DEFAULT_HOPS: usize = 20;
 const MAX_BLOCK_FRAMES: usize = 8192;
 const CALLBACK_TIMEOUT: Duration = Duration::from_millis(220);
+const RESERVE_HOPS: usize = 10;
+const LOOKAHEAD_HOPS: usize = 3;
+
+// Leave one batch for computation and 24 ms for VoxLock lookahead.
+// A complete batch can therefore wait at most another 56 ms in the FIFO.
+fn input_budget(hops: usize) -> usize {
+    (hops + RESERVE_HOPS - LOOKAHEAD_HOPS) * HOP
+}
 
 #[derive(ParamEnum)]
 pub enum Batch {
@@ -195,7 +211,7 @@ impl Session {
     // Budget one input batch, one batch for inference, and 80 ms for
     // model lookahead and scheduling. The host rate is 16 or 48 kHz.
     fn delay_frames(factor: usize, hops: usize) -> usize {
-        (2 * hops + 10) * HOP * factor
+        (2 * hops + RESERVE_HOPS) * HOP * factor
     }
     fn set_batch(&mut self, index: u32) {
         let hops = (MIN_HOPS + index as usize).min(MAX_HOPS);
@@ -233,6 +249,13 @@ impl Session {
         self.q.transition(READY, RESET);
     }
 
+    fn overload(&mut self) -> Status {
+        self.last = None;
+        self.waiting = self.delay;
+        self.q.transition(READY, OVERLOAD);
+        Status::Overload
+    }
+
     fn ensure_ready(&mut self) -> Result<(), Status> {
         let state = self.q.state.load(Acquire);
         if state == READY {
@@ -249,6 +272,11 @@ impl Session {
             MISSING => Status::Missing,
             BAD_WAV => Status::Invalid,
             MODEL => Status::Model,
+            OVERLOAD => Status::Overload,
+            RESYNC => {
+                self.q.transition(RESYNC, RESET);
+                Status::Overload
+            }
             _ => Status::Error,
         })
     }
@@ -315,13 +343,19 @@ impl Session {
         }
         if self.callback_timed_out(now)
             || (self.last.is_some() && channels != self.channels)
-            || stream_elapsed(now, self.last_progress)
-                > Duration::from_millis((self.delay / self.factor / 16) as u64)
             || !self.copy_mono(b)
-            || !self.q.input.push(&self.input[..n])
         {
             self.restart();
             return Err(Status::Audio);
+        }
+        // Count only previously queued frames and allow one large host block.
+        let limit = input_budget(self.q.hops.load(Acquire)) * self.factor;
+        if self.q.input.queued() > limit.max(self.last_frames)
+            || stream_elapsed(now, self.last_progress)
+                > Duration::from_millis((self.delay / self.factor / 16) as u64)
+            || !self.q.input.push(&self.input[..n])
+        {
+            return Err(self.overload());
         }
         self.channels = channels;
         self.last = Some(now);
@@ -332,8 +366,7 @@ impl Session {
             return Err(Status::Preparing);
         }
         if !self.q.output.pop(&mut self.output[skip..n]) {
-            self.restart();
-            return Err(Status::Error);
+            return Err(self.overload());
         }
         self.ensure_ready()?;
         Ok(&self.output[skip..n])
@@ -382,6 +415,7 @@ fn write_output(b: &mut AudioBuffer, separated: Result<&[f32], Status>, raw: boo
         Status::Error => Status::RawError,
         Status::Rate => Status::RawRate,
         Status::Audio => Status::RawAudio,
+        Status::Overload => Status::RawOverload,
         other => other,
     }
 }

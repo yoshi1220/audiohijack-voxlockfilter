@@ -25,6 +25,13 @@ impl Ring {
         self.read.store(self.write.load(Acquire), Release);
     }
 
+    // Called by either endpoint. Only the opposite cursor may advance
+    // during the snapshot, and neither endpoint runs during clear().
+    pub fn queued(&self) -> usize {
+        let read = self.read.load(Acquire);
+        self.write.load(Acquire).wrapping_sub(read)
+    }
+
     pub fn push(&self, samples: &[f32]) -> bool {
         let w = self.write.load(Relaxed);
         let used = w.wrapping_sub(self.read.load(Acquire));
@@ -54,7 +61,10 @@ impl Ring {
 #[test]
 fn wraps_without_overwriting_or_partial_reads() {
     let ring = Ring::new();
+    ring.read.store(usize::MAX - 1, Relaxed);
+    ring.write.store(usize::MAX - 1, Relaxed);
     assert!(ring.push(&vec![1.0; SIZE]));
+    assert_eq!(ring.queued(), SIZE);
     assert!(!ring.push(&[99.0]));
     assert!(ring.pop(&mut vec![0.0; SIZE - 1]));
     assert!(ring.push(&[2.0, 3.0]));
@@ -62,4 +72,5 @@ fn wraps_without_overwriting_or_partial_reads() {
     assert!(!ring.pop(&mut [0.0; 4]));
     assert!(ring.pop(&mut block));
     assert_eq!(block, [1.0, 2.0, 3.0]);
+    assert_eq!(ring.queued(), 0);
 }

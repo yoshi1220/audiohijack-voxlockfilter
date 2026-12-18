@@ -50,6 +50,12 @@ cargo install --git https://github.com/truce-audio/truce --rev 6b1b49fa9f98d48f3
 
 申告値には入出力機器や会議アプリの遅延を含みません。起動時には別途モデルの読み込み時間がかかります。
 
+v0.0.5 では処理が追いつかないときに、古い入力と未再生の分離音声をまとめて破棄します。48 kHz・256フレームでの処理待ちの上限は Batch に56 ms を加えた長さです。既定の160 ms では216 ms です。推論が遅れて終わった場合も、その結果は再生しません。
+
+過負荷で分離が止まると、Raw Fallback が Off なら無音（`Muted: overload`）、On なら現在の原音（`Raw: overload`）になります。初回は実行中の推論が終わり次第、再登録を試みます。過負荷が続くと再試行の間隔を最長2秒まで延ばします。分離の再開には再登録とバッファの準備にも時間がかかります。
+
+分離処理に入る信号が1秒以上ゼロで、直前の出力も1回分すべてゼロなら、無音が続く間は推論を休止します。小声を残すため、微小な音でも入力があれば推論を続けます。マイクが環境音を拾うと、話していない間も負荷は下がらないことがあります。
+
 **Status** は処理中に更新されます。`Not enrolled` は登録ファイルが見つからない状態、`Preparing` は準備中、`Separating` は分離中です。`Raw: preparing` や `Raw: engine` など `Raw` で始まる表示は原音が通っていることを示します。`Muted` は無音です。表示に応じて WAV の形式、モデルの同梱、サンプルレート、処理負荷を確認してください。ホスト側で表示値を選択しても分離の可否は変わりません。
 
 ## 録音から話者の声を抽出する
@@ -101,6 +107,19 @@ BATCH_INDEX=10 \
 cargo test --release --locked --manifest-path voice-filter/Cargo.toml \
   --no-default-features --features au,rt-paranoid -- --ignored --test-threads=1
 ```
+
+長時間の試験では `VOXLOCK_SOAK_SECONDS` に秒数を指定します。次の例は試験音声を3時間繰り返し、48 kHz・256フレームで処理します。結果の音声は保存しません。
+
+```bash
+VOXLOCK_MODEL_DIR="${VOICE_DATA:?}/sherpa-onnx-voxlock-int8" \
+REFERENCE_WAV="$HOME/Music/Audio Hijack/my_voice.wav" \
+MIX_WAV="$HOME/Music/Audio Hijack/test_mix.wav" \
+BATCH_INDEX=10 VOXLOCK_SOAK_SECONDS=10800 \
+cargo test --release --locked --manifest-path voice-filter/Cargo.toml \
+  --no-default-features --features au,rt-paranoid --lib paced_stream -- --ignored --nocapture
+```
+
+1分ごとに分離開始後の中断回数とそのうち過負荷による回数、分離できなかった合計時間と最長時間、入力キューにたまった最大フレーム数を表示します。中断しても最後まで処理を続け、中断があった場合や分離が始まらなかった場合は試験を失敗とします。
 
 ## ライセンス
 

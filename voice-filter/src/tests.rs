@@ -59,7 +59,9 @@ fn raw_fallback_is_opt_in_and_uses_current_channels_even_on_failure() {
     };
     let q = state.session.as_ref().unwrap().q.clone();
     assert!(q.output.push(&[0.9; 256]));
-    for code in [RESET, MISSING, BAD_WAV, MODEL, ENGINE, STOP, RELOAD] {
+    for code in [
+        RESET, MISSING, BAD_WAV, MODEL, ENGINE, STOP, RELOAD, OVERLOAD, RESYNC,
+    ] {
         q.state.store(code, Release);
         assert_eq!(plugin_block(&mut state, &params, &STEREO), SILENT);
         q.state.store(code, Release);
@@ -69,6 +71,7 @@ fn raw_fallback_is_opt_in_and_uses_current_channels_even_on_failure() {
             (code, params.status.value()),
             (RESET | RELOAD, Status::RawPreparing)
                 | (MISSING, Status::RawMissing)
+                | (OVERLOAD | RESYNC, Status::RawOverload)
                 | (BAD_WAV, Status::RawInvalid)
                 | (MODEL, Status::RawModel)
                 | (ENGINE | STOP, Status::RawError)
@@ -123,8 +126,8 @@ fn raw_fallback_covers_only_unavailable_frames_and_keeps_inference_running() {
     assert!(!q.input.pop(&mut [0.0]));
     // Underflow, then reinitialization. Never repeat the previous result.
     assert_eq!(plugin_block(&mut state, &params, &STEREO), STEREO);
-    assert!(matches!(params.status.value(), Status::RawError));
-    assert_eq!(q.state.load(Acquire), RESET);
+    assert!(matches!(params.status.value(), Status::RawOverload));
+    assert_eq!(q.state.load(Acquire), OVERLOAD);
     assert_eq!(
         plugin_block(&mut state, &params, &STEREO[..1]),
         [STEREO[0]; 2]
@@ -191,10 +194,44 @@ fn stalled_worker_and_full_input_discard_queued_audio() {
             assert_eq!(plugin_block(&mut state, &params, &STEREO), expected);
             assert!(matches!(
                 (raw, params.status.value()),
-                (true, Status::RawAudio) | (false, Status::Audio)
+                (true, Status::RawOverload) | (false, Status::Overload)
             ));
-            assert_eq!(q.state.load(Acquire), RESET);
+            assert_eq!(q.state.load(Acquire), OVERLOAD);
             assert_eq!(plugin_block(&mut state, &params, &STEREO), expected);
+        }
+    }
+}
+
+#[test]
+fn backlog_limit_revokes_both_queues_even_while_inference_is_progressing() {
+    for factor in [1, 3] {
+        for index in 0..=20 {
+            for raw in [false, true] {
+                let mut s = Session::new(factor);
+                let params = VoiceFilterParams::default();
+                params.batch.set_index(index);
+                params.raw_fallback.set_value(raw);
+                s.set_batch(index);
+                let q = s.q.clone();
+                q.state.store(READY, Release);
+                let frames = (80 + index as usize * 8 + 56) * 16 * factor;
+                assert!(q.input.push(&vec![0.3; frames]));
+                assert!(q.output.push(&[0.9; 8]));
+                s.waiting = 0;
+                let mut state = VoiceFilter { session: Some(s) };
+                assert_eq!(plugin_block(&mut state, &params, &STEREO), [[0.9; 4]; 2]);
+                assert_eq!(q.input.queued(), frames + 4);
+                q.heartbeat.fetch_add(1, Release);
+                let expected = if raw { STEREO } else { SILENT };
+                for _ in 0..2 {
+                    assert_eq!(plugin_block(&mut state, &params, &STEREO), expected);
+                    assert_eq!(q.state.load(Acquire), OVERLOAD);
+                    assert_eq!(q.input.queued(), frames + 4);
+                    assert_eq!(q.output.queued(), 4);
+                }
+                let s = state.session.as_ref().unwrap();
+                assert_eq!(s.waiting, s.delay);
+            }
         }
     }
 }
@@ -277,10 +314,11 @@ fn timing_and_faults() {
     assert!(s.q.output.push(&[0.1; 5]));
     for n in [8192, 8192, 2815] {
         assert!(render(&mut s, &vec![0.8; n]).1.iter().all(|&v| v == 0.0));
+        assert!(s.q.input.pop(&mut vec![0.; n]));
     }
     assert_eq!(render(&mut s, &[0.8; 6]).1, [0., 0.1, 0.1, 0.1, 0.1, 0.1]);
     assert_eq!(render(&mut s, &[0.8; 2]).1, [0.; 2]);
-    assert_eq!(s.q.state.load(Acquire), RESET);
+    assert_eq!(s.q.state.load(Acquire), OVERLOAD);
     for sample in [f32::NAN, f32::INFINITY] {
         s.q.state.store(READY, Release);
         assert_eq!(render(&mut s, &[sample]).1, [0.]);
@@ -339,6 +377,9 @@ fn paced_stream() {
         worker::run(&q, 3, Some(dir), Some(voice))
     }));
     await_state(&s, READY);
+    if let Ok(value) = std::env::var("VOXLOCK_SOAK_SECONDS") {
+        return soak(&mut s, &samples, value.parse().unwrap());
+    }
     let mut input: Vec<f32> = samples.iter().flat_map(|v| [*v; 3]).collect();
     input.resize(input.len() + s.delay, 0.0);
     let mut result = Vec::with_capacity(input.len());
@@ -382,6 +423,70 @@ fn paced_stream() {
     assert!(peak.abs_diff(s.delay + 72) <= 3);
 }
 
+// Reuse the input recording without storing a growing stream of results.
+// Keep driving the callback through failures and report aggregate counts only.
+fn soak(s: &mut Session, samples: &[f32], seconds: u32) {
+    const BLOCK: usize = 256;
+    const RATE: usize = 48_000;
+    assert!(seconds > 0);
+    let blocks = (seconds as usize * RATE).div_ceil(BLOCK);
+    let mut left = [0.; BLOCK];
+    let mut right = left;
+    let mut started = false;
+    let mut gap = 0;
+    let mut longest = 0;
+    let mut interruptions = 0;
+    let mut overloads = 0;
+    let mut missing = 0;
+    let mut peak_queue = 0;
+    let start = Instant::now();
+    for i in 0..blocks {
+        let input: [f32; BLOCK] =
+            std::array::from_fn(|j| samples[((i * BLOCK + j) / 3) % samples.len()]);
+        let status = s.process(
+            &mut AudioBuffer::from_slices_checked(
+                &[&input, &input],
+                &mut [&mut left, &mut right],
+                BLOCK,
+            ),
+            false,
+        );
+        assert!(left == right && left.iter().all(|v| v.is_finite()));
+        peak_queue = peak_queue.max(s.q.input.queued());
+        if matches!(status, Status::Active) {
+            started = true;
+            gap = 0;
+        } else {
+            assert!(left.iter().all(|&v| v == 0.0));
+            if started {
+                if gap == 0 {
+                    interruptions += 1;
+                    overloads += usize::from(matches!(status, Status::Overload));
+                }
+                gap += BLOCK;
+                missing += BLOCK;
+                longest = longest.max(gap);
+            }
+        }
+        let frames = (i + 1) * BLOCK;
+        if frames.is_multiple_of(RATE * 60) || i + 1 == blocks {
+            println!(
+                "{}s interruptions={interruptions} overloads={overloads} unavailable_ms={} longest_ms={} peak_input_frames={peak_queue}",
+                frames / RATE,
+                missing / 48,
+                longest / 48
+            );
+        }
+        thread::sleep(
+            Duration::from_secs_f64(frames as f64 / RATE as f64).saturating_sub(start.elapsed()),
+        );
+    }
+    assert!(
+        started && interruptions == 0,
+        "stream unavailable or interrupted"
+    );
+}
+
 fn await_state(s: &Session, expected: u8) {
     let start = Instant::now();
     while s.q.state.load(Acquire) != expected {
@@ -414,7 +519,7 @@ fn unchanged_invalid_files_still_retry_after_the_delay() {
 
 #[test]
 #[ignore = "verified models in VOXLOCK_MODEL_DIR"]
-fn repeated_gaps_start_fresh_streams_without_replaying_the_tail() {
+fn gaps_and_overloads_start_fresh_streams_without_replaying_the_tail() {
     let models = std::path::PathBuf::from(std::env::var_os("VOXLOCK_MODEL_DIR").unwrap());
     let dir = tempfile::tempdir().unwrap();
     let voice = dir.path().join("voice.wav");
@@ -426,7 +531,7 @@ fn repeated_gaps_start_fresh_streams_without_replaying_the_tail() {
     }));
     let input: Vec<_> = (0..8192).map(|i| (i as f32 * 0.04).sin() * 0.3).collect();
     let mut first = None;
-    for _ in 0..3 {
+    for overload in [false, true, true, false] {
         await_state(&s, READY);
         assert_eq!(s.waiting, s.delay);
         assert!(!s.q.output.pop(&mut [0.0]));
@@ -442,13 +547,27 @@ fn repeated_gaps_start_fresh_streams_without_replaying_the_tail() {
         assert!(s.q.output.pop(&mut block));
         assert!(block.iter().any(|&sample| sample != 0.0));
         assert!(first.get_or_insert(block) == &block);
-        // Leave the rest of the batch queued when the callbacks stop.
-        s.last = Some(stream_time() - Duration::from_secs(1));
+        // Leave the rest queued. Simulate either a stalled worker or a
+        // callback gap and wait for the actual worker to restart.
+        if overload {
+            s.beat = s.q.heartbeat.load(Acquire);
+            s.last = Some(stream_time());
+            s.last_progress = stream_time() - Duration::from_secs(1);
+        } else {
+            s.last = Some(stream_time() - Duration::from_secs(1));
+        }
         let (status, out) = render(&mut s, &[0.1; 256]);
-        assert!(matches!(status, Status::Audio));
         assert!(out == [0.0; 256]);
+        if overload {
+            assert!(matches!(status, Status::Overload));
+            await_state(&s, RESYNC);
+            assert_eq!(render(&mut s, &[0.1; 256]).1, [0.; 256]);
+        } else {
+            assert!(matches!(status, Status::Audio));
+        }
     }
     await_state(&s, READY);
+    assert_eq!(s.q.input.queued(), 0);
     assert!(!s.q.output.pop(&mut [0.0]));
 }
 
