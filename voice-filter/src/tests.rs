@@ -2,11 +2,16 @@ use super::*;
 use std::time::Instant;
 
 fn render(s: &mut Session, x: &[f32]) -> (Status, Vec<f32>) {
+    render_at(s, x, false, stream_time())
+}
+
+fn render_at(s: &mut Session, x: &[f32], raw: bool, now: StreamTime) -> (Status, Vec<f32>) {
     let mut left = vec![9.0; x.len()];
     let mut right = left.clone();
-    let status = s.process(
+    let status = s.process_at(
         &mut AudioBuffer::from_slices_checked(&[x, x], &mut [&mut left, &mut right], x.len()),
-        false,
+        raw,
+        now,
     );
     assert!(left == right);
     (status, left)
@@ -204,37 +209,64 @@ fn stalled_worker_and_full_input_discard_queued_audio() {
 
 #[test]
 fn split_host_block_keeps_ready_output_until_a_full_batch_is_overdue() {
-    for raw in [false, true] {
+    for parts in [&[4_096][..], &[3_840, 256], &[3_584, 256, 256], &[256; 16]] {
+        for raw in [false, true] {
+            let mut s = Session::new(3);
+            s.q.state.store(READY, Release);
+            s.waiting = 0;
+            // After 13 x 4096 frames, the worker has taken one hop and six
+            // 160 ms batches. The remaining input cannot fill a batch yet.
+            assert!(s.q.input.push(&[0.0; 6_784]));
+            assert!(s.q.output.push(&[0.25; 11_264]));
+            let start = stream_time();
+            for (i, &n) in parts.iter().enumerate() {
+                let now = start + Duration::from_micros(100 * i as u64);
+                let (status, out) = render_at(&mut s, &vec![0.5; n], raw, now);
+                assert!(matches!(status, Status::Active));
+                assert!(out.iter().all(|v| *v == 0.25));
+            }
+            assert_eq!(s.q.state.load(Acquire), READY);
+            assert_eq!(s.q.input.queued(), 10_880);
+            assert_eq!(s.q.output.queued(), 7_168);
+
+            // With no worker progress, the next paced block must revoke both queues.
+            let next = start + Duration::from_micros(85_333);
+            let (_, out) = render_at(&mut s, &[0.5; 256], raw, next);
+            assert_eq!(out, [if raw { 0.5 } else { 0.0 }; 256]);
+            assert_eq!(s.q.state.load(Acquire), OVERLOAD);
+        }
+    }
+}
+
+#[test]
+fn consecutive_slices_cannot_extend_the_time_or_frame_limit() {
+    for (second, elapsed_us) in [(256, 2_000), (4_096, 1_500)] {
         let mut s = Session::new(3);
         s.q.state.store(READY, Release);
-        s.waiting = 0;
-        // After 13 x 4096 frames, the worker has taken one hop and six
-        // 160 ms batches. The remaining input cannot fill a batch yet.
         assert!(s.q.input.push(&[0.0; 6_784]));
-        assert!(s.q.output.push(&[0.25; 11_264]));
-        for n in [3_840, 256] {
-            let input = vec![0.5; n];
-            let mut left = vec![0.; n];
-            let mut right = vec![0.; n];
-            let mut outputs = [&mut left[..], &mut right[..]];
-            let inputs = [input.as_slice(), input.as_slice()];
-            let mut b = AudioBuffer::from_slices_checked(&inputs, &mut outputs, n);
-            assert!(matches!(s.process(&mut b, raw), Status::Active));
-            assert!(left == right && left.iter().all(|v| *v == 0.25));
+        let start = stream_time();
+        for (n, us) in [(4_096, 0), (second, 1_000)] {
+            let now = start + Duration::from_micros(us);
+            let (status, _) = render_at(&mut s, &vec![0.5; n], false, now);
+            assert!(matches!(status, Status::Preparing));
         }
-        assert_eq!(s.q.state.load(Acquire), READY);
-        assert_eq!(s.q.input.queued(), 10_880);
-        assert_eq!(s.q.output.queued(), 7_168);
-
-        // With no worker progress, the very next callback must revoke both queues.
-        let params = VoiceFilterParams::default();
-        params.raw_fallback.set_value(raw);
-        let q = s.q.clone();
-        let mut state = VoiceFilter { session: Some(s) };
-        let expected = if raw { STEREO } else { SILENT };
-        assert_eq!(plugin_block(&mut state, &params, &STEREO), expected);
-        assert_eq!(q.state.load(Acquire), OVERLOAD);
+        let now = start + Duration::from_micros(elapsed_us);
+        let (status, _) = render_at(&mut s, &[0.5], false, now);
+        assert!(matches!(status, Status::Overload));
     }
+}
+
+#[test]
+fn split_16khz_block_uses_the_whole_duration_for_gap_detection() {
+    let mut s = Session::new(1);
+    s.q.state.store(READY, Release);
+    let start = stream_time();
+    for frames in [3_840, 256] {
+        let (status, _) = render_at(&mut s, &vec![0.1; frames], false, start);
+        assert!(matches!(status, Status::Preparing));
+    }
+    assert!(!s.callback_timed_out(start + Duration::from_millis(256)));
+    assert!(s.callback_timed_out(start + Duration::from_millis(300)));
 }
 
 #[test]
@@ -312,6 +344,7 @@ fn long_blocks_use_the_previous_frame_count_to_detect_gaps() {
         let mut s = Session::new(factor);
         s.q.state.store(READY, Release);
         render(&mut s, &vec![0.1; frames]);
+        assert!(s.q.input.pop(&mut vec![0.; frames]));
         s.last = Some(stream_time() - Duration::from_millis(elapsed_ms));
         s.waiting = 0;
         assert!(s.q.output.push(&[0.4; 256]));

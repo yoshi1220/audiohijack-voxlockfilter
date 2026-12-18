@@ -76,6 +76,9 @@ const MAX_HOPS: usize = 30;
 const DEFAULT_HOPS: usize = 20;
 const MAX_BLOCK_FRAMES: usize = 8192;
 const CALLBACK_TIMEOUT: Duration = Duration::from_millis(220);
+// Truce can render one host block in several synchronous calls. Bound
+// grouping by the shortest worker poll and by the maximum block size.
+const SUB_BLOCK_WINDOW: Duration = Duration::from_millis(2);
 const RESERVE_HOPS: usize = 10;
 const LOOKAHEAD_HOPS: usize = 3;
 
@@ -282,7 +285,11 @@ impl Session {
     }
 
     fn process(&mut self, b: &mut AudioBuffer, raw: bool) -> Status {
-        let samples = match self.separate(b) {
+        self.process_at(b, raw, stream_time())
+    }
+
+    fn process_at(&mut self, b: &mut AudioBuffer, raw: bool, now: StreamTime) -> Status {
+        let samples = match self.separate(b, now) {
             Ok(samples) => samples,
             Err(reason) => return write_output(b, Err(reason), raw),
         };
@@ -331,11 +338,10 @@ impl Session {
     }
 
     // Only a suffix may be ready when the startup delay ends mid-block.
-    fn separate(&mut self, b: &AudioBuffer) -> Result<&[f32], Status> {
+    fn separate(&mut self, b: &AudioBuffer, now: StreamTime) -> Result<&[f32], Status> {
         let n = b.num_samples();
         let channels = b.num_input_channels();
         self.ensure_ready()?;
-        let now = stream_time();
         let beat = self.q.heartbeat.load(Acquire);
         if self.last.is_none() || beat != self.beat {
             self.last_progress = now;
@@ -348,8 +354,18 @@ impl Session {
             self.restart();
             return Err(Status::Audio);
         }
-        // A large host block can complete a partial batch and cross the
-        // limit in one push. Allow that batch one callback to be picked up.
+        // Anchor the window to the first slice so successive calls cannot
+        // extend it. Count the whole block when checking the next gap.
+        if self
+            .last
+            .is_none_or(|start| stream_elapsed(now, start) >= SUB_BLOCK_WINDOW)
+            || self.last_frames + n > MAX_BLOCK_FRAMES
+        {
+            self.last = Some(now);
+            self.last_frames = 0;
+        }
+        // A partial batch completed within this block has had no chance
+        // to drain yet. A batch already queued before the block gets no grace.
         let hops = self.q.hops.load(Acquire);
         let queued = self.q.input.queued();
         let overdue = queued > input_budget(hops) * self.factor
@@ -362,8 +378,7 @@ impl Session {
             return Err(self.overload());
         }
         self.channels = channels;
-        self.last = Some(now);
-        self.last_frames = n;
+        self.last_frames += n;
         let skip = self.waiting.min(n);
         self.waiting -= skip;
         if skip == n {
