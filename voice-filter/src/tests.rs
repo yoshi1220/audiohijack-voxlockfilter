@@ -203,6 +203,41 @@ fn stalled_worker_and_full_input_discard_queued_audio() {
 }
 
 #[test]
+fn split_host_block_keeps_ready_output_until_a_full_batch_is_overdue() {
+    for raw in [false, true] {
+        let mut s = Session::new(3);
+        s.q.state.store(READY, Release);
+        s.waiting = 0;
+        // After 13 x 4096 frames, the worker has taken one hop and six
+        // 160 ms batches. The remaining input cannot fill a batch yet.
+        assert!(s.q.input.push(&[0.0; 6_784]));
+        assert!(s.q.output.push(&[0.25; 11_264]));
+        for n in [3_840, 256] {
+            let input = vec![0.5; n];
+            let mut left = vec![0.; n];
+            let mut right = vec![0.; n];
+            let mut outputs = [&mut left[..], &mut right[..]];
+            let inputs = [input.as_slice(), input.as_slice()];
+            let mut b = AudioBuffer::from_slices_checked(&inputs, &mut outputs, n);
+            assert!(matches!(s.process(&mut b, raw), Status::Active));
+            assert!(left == right && left.iter().all(|v| *v == 0.25));
+        }
+        assert_eq!(s.q.state.load(Acquire), READY);
+        assert_eq!(s.q.input.queued(), 10_880);
+        assert_eq!(s.q.output.queued(), 7_168);
+
+        // With no worker progress, the very next callback must revoke both queues.
+        let params = VoiceFilterParams::default();
+        params.raw_fallback.set_value(raw);
+        let q = s.q.clone();
+        let mut state = VoiceFilter { session: Some(s) };
+        let expected = if raw { STEREO } else { SILENT };
+        assert_eq!(plugin_block(&mut state, &params, &STEREO), expected);
+        assert_eq!(q.state.load(Acquire), OVERLOAD);
+    }
+}
+
+#[test]
 fn backlog_limit_revokes_both_queues_even_while_inference_is_progressing() {
     for factor in [1, 3] {
         for index in 0..=20 {
@@ -359,6 +394,10 @@ fn rt_safe() {
     }
 }
 
+fn has_signal(samples: &[f32]) -> bool {
+    samples.iter().any(|&v| v.abs() > 0.001)
+}
+
 #[test]
 #[ignore = "verified models and test WAVs outside Git, run optimized"]
 fn paced_stream() {
@@ -407,7 +446,7 @@ fn paced_stream() {
         );
     }
     assert!(result[..s.delay].iter().all(|&v| v == 0.0));
-    assert!(result.iter().any(|&v| v.abs() > 0.001));
+    assert!(has_signal(&result));
     let score = |lag: usize| {
         result[lag..]
             .iter()
@@ -421,6 +460,56 @@ fn paced_stream() {
         .unwrap();
     println!("Estimated delay: {peak} frames");
     assert!(peak.abs_diff(s.delay + 72) <= 3);
+}
+
+// Status::Active also covers a worker that only publishes zeros. Check
+// each replay of the test recording, even across host block boundaries.
+#[derive(Default)]
+struct SoakSignal {
+    offset: usize,
+    heard_in_loop: bool,
+    heard_any: bool,
+    silent_loops: usize,
+}
+
+impl SoakSignal {
+    fn observe(&mut self, mut output: &[f32], loop_frames: usize) {
+        assert!(self.offset < loop_frames);
+        while !output.is_empty() {
+            let n = output.len().min(loop_frames - self.offset);
+            self.heard_in_loop |= has_signal(&output[..n]);
+            self.heard_any |= self.heard_in_loop;
+            self.offset += n;
+            if self.offset == loop_frames {
+                self.silent_loops += usize::from(!self.heard_in_loop);
+                self.offset = 0;
+                self.heard_in_loop = false;
+            }
+            output = &output[n..];
+        }
+    }
+
+    fn passed(&self) -> bool {
+        // A short run must still produce sound. A final partial replay
+        // can legitimately end before the speaker begins.
+        self.heard_any && self.silent_loops == 0
+    }
+}
+
+#[test]
+fn soak_rejects_silent_replays_without_requiring_sound_in_every_block() {
+    let mut signal = SoakSignal::default();
+    signal.observe(&[0., 0., 0.001], 5);
+    assert!(!signal.passed());
+    signal.observe(&[-0.1], 5);
+    assert!(signal.passed());
+    // Complete the first replay, then cross another boundary. The sound
+    // in the third replay must not mask a completely silent second one.
+    signal.observe(&[0.; 4], 5);
+    assert!(signal.passed());
+    signal.observe(&[0., 0., 0.1], 5);
+    assert!(!signal.passed());
+    assert_eq!(signal.silent_loops, 1);
 }
 
 // Reuse the input recording without storing a growing stream of results.
@@ -439,6 +528,9 @@ fn soak(s: &mut Session, samples: &[f32], seconds: u32) {
     let mut overloads = 0;
     let mut missing = 0;
     let mut peak_queue = 0;
+    let mut signal = SoakSignal::default();
+    let latency = s.delay + wav::LOWPASS_DELAY;
+    let loop_frames = samples.len() * 3;
     let start = Instant::now();
     for i in 0..blocks {
         let input: [f32; BLOCK] =
@@ -452,6 +544,8 @@ fn soak(s: &mut Session, samples: &[f32], seconds: u32) {
             false,
         );
         assert!(left == right && left.iter().all(|v| v.is_finite()));
+        let skip = latency.saturating_sub(i * BLOCK).min(BLOCK);
+        signal.observe(&left[skip..], loop_frames);
         peak_queue = peak_queue.max(s.q.input.queued());
         if matches!(status, Status::Active) {
             started = true;
@@ -471,10 +565,11 @@ fn soak(s: &mut Session, samples: &[f32], seconds: u32) {
         let frames = (i + 1) * BLOCK;
         if frames.is_multiple_of(RATE * 60) || i + 1 == blocks {
             println!(
-                "{}s interruptions={interruptions} overloads={overloads} unavailable_ms={} longest_ms={} peak_input_frames={peak_queue}",
+                "{}s interruptions={interruptions} overloads={overloads} unavailable_ms={} longest_ms={} peak_input_frames={peak_queue} silent_loops={}",
                 frames / RATE,
                 missing / 48,
-                longest / 48
+                longest / 48,
+                signal.silent_loops
             );
         }
         thread::sleep(
@@ -485,6 +580,7 @@ fn soak(s: &mut Session, samples: &[f32], seconds: u32) {
         started && interruptions == 0,
         "stream unavailable or interrupted"
     );
+    assert!(signal.passed(), "no audible output or a silent replay");
 }
 
 fn await_state(s: &Session, expected: u8) {

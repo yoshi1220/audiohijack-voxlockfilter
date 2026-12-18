@@ -348,9 +348,13 @@ impl Session {
             self.restart();
             return Err(Status::Audio);
         }
-        // Count only previously queued frames and allow one large host block.
-        let limit = input_budget(self.q.hops.load(Acquire)) * self.factor;
-        if self.q.input.queued() > limit.max(self.last_frames)
+        // A large host block can complete a partial batch and cross the
+        // limit in one push. Allow that batch one callback to be picked up.
+        let hops = self.q.hops.load(Acquire);
+        let queued = self.q.input.queued();
+        let overdue = queued > input_budget(hops) * self.factor
+            && queued.saturating_sub(self.last_frames) >= hops * HOP * self.factor;
+        if overdue
             || stream_elapsed(now, self.last_progress)
                 > Duration::from_millis((self.delay / self.factor / 16) as u64)
             || !self.q.input.push(&self.input[..n])
